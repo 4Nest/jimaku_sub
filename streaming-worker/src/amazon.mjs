@@ -187,19 +187,21 @@ function parseAmazonCatalog(scriptJsons, extraWidgets) {
   return { title: mainTitle, items, hasIncomplete };
 }
 
-export async function syncAmazonWatch({
+async function runAmazonWithSource({
   watch,
   cookieCloud,
   proxyUrl,
   profileDir,
-  keepRuby = true,
+  keepRuby,
   onSubtitle,
+  cookieSource,
+  forceRefresh,
 }) {
   const amznProfileDir = path.join(profileDir, 'amazon');
   fs.mkdirSync(amznProfileDir, { recursive: true });
-  const { cookies } = await cookieCloud.getSiteCookies(['amazon.co.jp', 'primevideo.com'], false);
+  const { cookies } = await cookieCloud.getSiteCookies(['amazon.co.jp', 'primevideo.com'], forceRefresh, cookieSource);
   if (cookies.length === 0) {
-    throw new AuthExpiredError('CookieCloud 缺少 amazon.co.jp / primevideo.com 登录 Cookie');
+    throw new AuthExpiredError(`来源 ${cookieSource} 缺少 amazon.co.jp / primevideo.com 登录 Cookie`);
   }
 
   const context = await chromium.launchPersistentContext(amznProfileDir, {
@@ -220,6 +222,7 @@ export async function syncAmazonWatch({
   let fetchedCount = 0;
 
   try {
+    await context.clearCookies();
     await context.addCookies(cookies);
 
     await context.route('**/*', (route) => {
@@ -393,4 +396,40 @@ export async function syncAmazonWatch({
     await context.close();
     if (dispatcher) await dispatcher.close();
   }
+}
+
+export async function syncAmazonWatch({
+  watch,
+  cookieCloud,
+  proxyUrl,
+  profileDir,
+  keepRuby = true,
+  onSubtitle,
+}) {
+  let lastAuthErr = null;
+  for (const [cookieSource, forceRefresh] of [
+    ['local', false],
+    ['cloud', false],
+    ['cloud', true],
+  ]) {
+    try {
+      return await runAmazonWithSource({
+        watch,
+        cookieCloud,
+        proxyUrl,
+        profileDir,
+        keepRuby,
+        onSubtitle,
+        cookieSource,
+        forceRefresh,
+      });
+    } catch (err) {
+      if (err instanceof AuthExpiredError) {
+        lastAuthErr = err;
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastAuthErr || new AuthExpiredError('Amazon 登录态已失效');
 }

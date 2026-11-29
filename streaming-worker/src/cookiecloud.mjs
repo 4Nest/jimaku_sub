@@ -177,21 +177,29 @@ export class CookieCloudClient {
   }
 
   /**
-   * 按站点根域合并本地 cookies.txt 与 CookieCloud 的有效 Cookie（CookieCloud 同名项覆盖旧项）
+   * 仅从本地 cookies.txt 读取指定根域的有效 Cookie
    */
-  async getSiteCookies(domains, force = false) {
+  getLocalSiteCookies(domains) {
     const wantedRoots = new Set(domains.map((d) => registrableDomain(d.toLowerCase())));
     const dedup = new Map();
-
-    // 1) 先载入本地 cookies.txt（兜底与补齐子域会话项）
     const local = this.readLocalCookies();
     for (const c of local.cookies) {
       const cleanDom = c.domain.replace(/^\./, '');
       if (!cleanDom || !wantedRoots.has(registrableDomain(cleanDom))) continue;
       dedup.set(`${c.domain}|${c.path}|${c.name}`, c);
     }
+    return { updateTime: local.mtimeIso, cookies: Array.from(dedup.values()) };
+  }
 
-    // 2) 再叠加 CookieCloud 最新同步项（优先级更高）
+  /**
+   * 仅从 CookieCloud 读取指定根域的有效 Cookie
+   */
+  async getCloudSiteCookies(domains, force = false) {
+    if (!this.hasCloud) {
+      return { updateTime: '', cookies: [] };
+    }
+    const wantedRoots = new Set(domains.map((d) => registrableDomain(d.toLowerCase())));
+    const dedup = new Map();
     const { cookieData, updateTime } = await this.sync(force);
     const nowSec = Date.now() / 1000;
     for (const [bucket, list] of Object.entries(cookieData)) {
@@ -217,19 +225,52 @@ export class CookieCloudClient {
         dedup.set(`${normalized.domain}|${normalized.path}|${normalized.name}`, normalized);
       }
     }
+    return { updateTime, cookies: Array.from(dedup.values()) };
+  }
 
-    return { updateTime: updateTime || local.mtimeIso, cookies: Array.from(dedup.values()) };
+  /**
+   * 按指定来源返回站点 Cookie（source: 'auto' | 'local' | 'cloud'）。
+   * 'auto' 默认优先使用本地 cookies.txt（若存在对应站点），否则使用 CookieCloud。
+   */
+  async getSiteCookies(domains, force = false, source = 'auto') {
+    if (source === 'local') {
+      return { ...this.getLocalSiteCookies(domains), source: 'local' };
+    }
+    if (source === 'cloud') {
+      return { ...(await this.getCloudSiteCookies(domains, force)), source: 'cloud' };
+    }
+    const local = this.getLocalSiteCookies(domains);
+    if (local.cookies.length > 0) {
+      return { ...local, source: 'local' };
+    }
+    const cloud = await this.getCloudSiteCookies(domains, force);
+    return { ...cloud, source: 'cloud' };
+  }
+
+  /**
+   * 计算某组站点 Cookie 的内容指纹（用于判断该平台 Cookie 本身是否真的更新，避免无关站点刷新引发误恢复告警）
+   */
+  async getSiteFingerprint(domains) {
+    const local = this.getLocalSiteCookies(domains).cookies;
+    let cloud = [];
+    try {
+      cloud = (await this.getCloudSiteCookies(domains, false)).cookies;
+    } catch (_) {}
+    const canonical = [...local.map((c) => `L:${c.domain}:${c.name}=${c.value}`), ...cloud.map((c) => `C:${c.domain}:${c.name}=${c.value}`)]
+      .sort()
+      .join('\n');
+    return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16);
   }
 
   /**
    * 构造给指定 URL 的 RFC 6265 Cookie 请求头
    */
-  async getCookieHeader(targetUrl, force = false) {
+  async getCookieHeader(targetUrl, force = false, source = 'auto') {
     const u = new URL(targetUrl);
     const host = u.hostname.toLowerCase();
     const reqPath = u.pathname || '/';
     const isHttps = u.protocol === 'https:';
-    const { updateTime, cookies } = await this.getSiteCookies([host], force);
+    const { updateTime, cookies, source: usedSource } = await this.getSiteCookies([host], force, source);
 
     const matched = cookies.filter((c) => {
       if (c.secure && !isHttps) return false;
@@ -240,6 +281,6 @@ export class CookieCloudClient {
     });
 
     const header = matched.map((c) => `${c.name}=${c.value}`).join('; ');
-    return { updateTime, header, count: matched.length };
+    return { updateTime, header, count: matched.length, source: usedSource };
   }
 }

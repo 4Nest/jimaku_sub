@@ -31,8 +31,12 @@ const cookieCloud = new CookieCloudClient({
   cookiesFile: COOKIES_FILE,
 });
 
-// 某平台认证失效后记录当时的 CookieCloud update_time，待用户重新同步后自动恢复
-const pausedPlatformUntilUpdate = new Map();
+// 某平台认证失效后记录该平台 Cookie 的内容指纹，仅当该平台自身 Cookie 更新后才自动恢复（避免无关站点刷屏）
+const pausedPlatformFingerprint = new Map();
+const PLATFORM_DOMAINS = {
+  netflix: ['netflix.com'],
+  amazon: ['amazon.co.jp', 'primevideo.com'],
+};
 let running = false;
 let shuttingDown = false;
 
@@ -76,20 +80,19 @@ async function runCheckCycle(reason = 'scheduled') {
       return;
     }
 
-    const ccMeta = await cookieCloud.sync(false);
-    const currentUpdateTime = ccMeta.updateTime || '';
-
     for (const watch of watches) {
       if (shuttingDown) break;
       const platform = String(watch.platform || '').toLowerCase();
+      const domains = PLATFORM_DOMAINS[platform] || [];
 
-      const pausedAt = pausedPlatformUntilUpdate.get(platform);
-      if (pausedAt !== undefined) {
-        if (currentUpdateTime && currentUpdateTime !== pausedAt) {
-          console.log(`[worker] CookieCloud updated (${currentUpdateTime}), resuming ${platform}`);
-          pausedPlatformUntilUpdate.delete(platform);
+      const pausedFp = pausedPlatformFingerprint.get(platform);
+      if (pausedFp !== undefined) {
+        const currentFp = await cookieCloud.getSiteFingerprint(domains);
+        if (currentFp && currentFp !== pausedFp) {
+          console.log(`[worker] ${platform} cookies changed (${pausedFp} -> ${currentFp}), resuming`);
+          pausedPlatformFingerprint.delete(platform);
         } else {
-          console.log(`[worker] skipping ${platform} watch #${watch.id} (waiting for CookieCloud refresh)`);
+          console.log(`[worker] skipping ${platform} watch #${watch.id} (waiting for ${platform} cookies update)`);
           continue;
         }
       }
@@ -123,6 +126,7 @@ async function runCheckCycle(reason = 'scheduled') {
           continue;
         }
 
+        pausedPlatformFingerprint.delete(platform);
         await apiRequest('POST', `/api/watches/${watch.id}/status`, {
           title_ja: result.titleJa || null,
           title_en: null,
@@ -141,10 +145,11 @@ async function runCheckCycle(reason = 'scheduled') {
         }).catch(() => {});
 
         if (err instanceof AuthExpiredError) {
-          pausedPlatformUntilUpdate.set(platform, currentUpdateTime);
+          const fp = await cookieCloud.getSiteFingerprint(domains);
+          pausedPlatformFingerprint.set(platform, fp);
           await sendAlert(
             platform,
-            `${msg}\n已暂停 ${platform} 自动轮询；请在浏览器重新登录并等待 CookieCloud 同步，同步后将自动恢复。`
+            `${msg}\n已暂停 ${platform} 自动轮询；请在浏览器重新登录并等待 CookieCloud 同步（或更新 cookies.txt），检测到 ${platform} Cookie 变更后将自动恢复。`
           );
         }
       }

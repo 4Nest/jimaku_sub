@@ -60,14 +60,20 @@ function createDispatcher(proxyUrl) {
 /**
  * 阶段 1：纯 HTTP 轻检测 Netflix 元数据（不启动浏览器），返回影片/剧集完整分集列表
  */
-export async function fetchNetflixMetadata(seriesId, cookieCloud, proxyUrl, forceCookieRefresh = false) {
+export async function fetchNetflixMetadata(
+  seriesId,
+  cookieCloud,
+  proxyUrl,
+  forceCookieRefresh = false,
+  cookieSource = 'auto'
+) {
   const metaUrl = `https://www.netflix.com/nq/website/memberapi/release/metadata?movieid=${encodeURIComponent(
     seriesId
   )}&imageFormat=webp&withSize=true&materialize=true`;
 
-  const { header, count } = await cookieCloud.getCookieHeader(metaUrl, forceCookieRefresh);
+  const { header, count } = await cookieCloud.getCookieHeader(metaUrl, forceCookieRefresh, cookieSource);
   if (count === 0) {
-    throw new AuthExpiredError('CookieCloud 中未找到 netflix.com 登录 Cookie');
+    throw new AuthExpiredError(`来源 ${cookieSource} 中未找到 netflix.com 登录 Cookie`);
   }
 
   const dispatcher = createDispatcher(proxyUrl);
@@ -197,15 +203,30 @@ export async function syncNetflixWatch({
   keepRuby = true,
   onSubtitle,
 }) {
-  let meta;
-  try {
-    meta = await fetchNetflixMetadata(watch.series_id, cookieCloud, proxyUrl, false);
-  } catch (err) {
-    if (err instanceof AuthExpiredError) {
-      meta = await fetchNetflixMetadata(watch.series_id, cookieCloud, proxyUrl, true);
-    } else {
+  // 自动择优：依次尝试本地 cookies.txt 与 CookieCloud（仅当两个来源都认证失败才报错）
+  let meta = null;
+  let activeSource = 'local';
+  let lastAuthErr = null;
+
+  for (const [src, forceRefresh] of [
+    ['local', false],
+    ['cloud', false],
+    ['cloud', true],
+  ]) {
+    try {
+      meta = await fetchNetflixMetadata(watch.series_id, cookieCloud, proxyUrl, forceRefresh, src);
+      activeSource = src;
+      break;
+    } catch (err) {
+      if (err instanceof AuthExpiredError) {
+        lastAuthErr = err;
+        continue;
+      }
       throw err;
     }
+  }
+  if (!meta) {
+    throw lastAuthErr || new AuthExpiredError('Netflix 登录态已失效');
   }
 
   const alreadySet = new Set(watch.ingested_episodes || []);
@@ -218,9 +239,9 @@ export async function syncNetflixWatch({
 
   const nfProfileDir = path.join(profileDir, 'netflix');
   fs.mkdirSync(nfProfileDir, { recursive: true });
-  const { cookies } = await cookieCloud.getSiteCookies(['netflix.com'], false);
+  const { cookies } = await cookieCloud.getSiteCookies(['netflix.com'], false, activeSource);
   if (cookies.length === 0) {
-    throw new AuthExpiredError('CookieCloud 缺少 netflix.com Cookie');
+    throw new AuthExpiredError('缺少 netflix.com Cookie');
   }
 
   const launchArgs = [
@@ -243,6 +264,7 @@ export async function syncNetflixWatch({
   const dispatcher = createDispatcher(proxyUrl);
 
   try {
+    await context.clearCookies();
     await context.addCookies(cookies);
 
     // 拦截视频/音频/图片分片，只放行文档、JS 与 API/Manifest 请求
