@@ -3,7 +3,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const CACHE_TTL_MS = 5 * 60 * 1000;
+const CACHE_TTL_MS = 15 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 60 * 1000;
 const SLD = new Set(['co', 'com', 'net', 'org', 'gov', 'edu', 'ac', 'ne', 'or']);
 
 function registrableDomain(host) {
@@ -119,7 +120,7 @@ export class CookieCloudClient {
       try {
         const res = await fetch(`${this.server}/get/${this.uuid}`, {
           headers: { Connection: 'close' },
-          signal: AbortSignal.timeout(20_000),
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         if (!res.ok) {
           throw new Error(`CookieCloud HTTP ${res.status}`);
