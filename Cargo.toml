@@ -18,6 +18,8 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 anyhow = "1.0"
 uuid = { version = "1.15", features = ["v4"] }
+axum = { version = "0.7", default-features = false, features = ["tokio", "http1", "json"] }
+base64 = "0.22"
 
 [profile.release]
 opt-level = 3

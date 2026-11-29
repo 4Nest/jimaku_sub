@@ -45,6 +45,12 @@ mod cmd_def {
         Unsub(String),
         #[command(description = "列出当前订阅")]
         Listsubs,
+        #[command(description = "添加流媒体追更 /watch <Netflix或Amazon链接> [番名]")]
+        Watch(String),
+        #[command(description = "列出当前流媒体追更任务")]
+        Watches,
+        #[command(description = "删除流媒体追更 /unwatch <id|剧集ID>")]
+        Unwatch(String),
     }
 }
 pub use cmd_def::Command;
@@ -88,6 +94,7 @@ pub async fn answer(bot: Bot, msg: Message, cmd: Command, state: AppState) -> Re
 
             match state.scheduler.try_check_now(&state.cancel).await {
                 Ok(true) => {
+                    trigger_streaming_worker(&state);
                     bot.send_message(chat_id, "✅ 检查完成").await?;
                 }
                 Ok(false) => {
@@ -103,6 +110,9 @@ pub async fn answer(bot: Bot, msg: Message, cmd: Command, state: AppState) -> Re
         Command::Download(args) => handle_download(&bot, chat_id, &state, &args).await?,
         Command::Sub(args) => handle_subscribe(&bot, chat_id, &state, &args).await?,
         Command::Unsub(args) => handle_unsubscribe(&bot, chat_id, &state, &args).await?,
+        Command::Watch(args) => handle_watch(&bot, chat_id, &state, &args).await?,
+        Command::Watches => handle_list_watches(&bot, chat_id, &state).await?,
+        Command::Unwatch(args) => handle_unwatch(&bot, chat_id, &state, &args).await?,
         Command::Listsubs => match state.db.list_subscriptions().await {
             Ok(subs) if subs.is_empty() => {
                 bot.send_message(chat_id, "📭 当前没有动态订阅").await?;
@@ -650,11 +660,367 @@ fn parse_release_keywords(rule: &str) -> Vec<String> {
         .collect()
 }
 
+fn trigger_streaming_worker(state: &AppState) {
+    let url = state.config.ingest.worker_trigger_url.trim().to_string();
+    let token = state.config.ingest.token.trim().to_string();
+    if url.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut req = client.post(&url);
+        if !token.is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", token));
+        }
+        if let Err(e) = req.send().await {
+            warn!("Failed to trigger streaming-worker at {}: {}", url, e);
+        }
+    });
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedWatchArgs {
+    platform: &'static str,
+    series_id: String,
+    source_url: String,
+    title_ja: Option<String>,
+    anilist_id: Option<i32>,
+}
+
+fn parse_watch_args(raw: &str) -> std::result::Result<ParsedWatchArgs, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "用法:\n/watch https://www.netflix.com/title/81234567 [番名]\n/watch https://www.amazon.co.jp/gp/video/detail/B0XXXXXXXX [番名]\n/watch nf 81234567 [番名] [-a 154587]\n/watch amzn B0XXXXXXXX [番名] [-a 154587]",
+        );
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Err("参数不能为空");
+    }
+
+    let (idx, platform, series_id, source_url) =
+        if tokens[0].starts_with("http://") || tokens[0].starts_with("https://") {
+            let (p, sid, url) = parse_streaming_url(tokens[0])?;
+            (1usize, p, sid, url)
+        } else {
+            let plat_raw = tokens[0].to_ascii_lowercase();
+            let platform = match plat_raw.as_str() {
+                "nf" | "netflix" => "netflix",
+                "amzn" | "amazon" | "prime" | "pv" => "amazon",
+                _ => return Err("请提供 Netflix/Amazon 链接，或以 nf / amzn 开头"),
+            };
+            if tokens.len() < 2 {
+                return Err("缺少剧集 ID 或链接");
+            }
+            let (p, sid, url) =
+                if tokens[1].starts_with("http://") || tokens[1].starts_with("https://") {
+                    let (p, sid, url) = parse_streaming_url(tokens[1])?;
+                    if p != platform {
+                        return Err("链接域名与指定平台不一致");
+                    }
+                    (p, sid, url)
+                } else if platform == "netflix" {
+                    let id = tokens[1].trim();
+                    if !id.chars().all(|c| c.is_ascii_digit()) {
+                        return Err("Netflix 剧集 ID 必须为纯数字");
+                    }
+                    (
+                        "netflix",
+                        id.to_string(),
+                        format!("https://www.netflix.com/title/{}", id),
+                    )
+                } else {
+                    let asin = tokens[1].trim();
+                    (
+                        "amazon",
+                        asin.to_string(),
+                        format!("https://www.amazon.co.jp/gp/video/detail/{}", asin),
+                    )
+                };
+            (2usize, p, sid, url)
+        };
+
+    let mut title_parts: Vec<&str> = Vec::new();
+    let mut anilist_id: Option<i32> = None;
+    let mut i = idx;
+    while i < tokens.len() {
+        if (tokens[i] == "-a" || tokens[i] == "--anilist") && i + 1 < tokens.len() {
+            anilist_id = tokens[i + 1].parse::<i32>().ok();
+            i += 2;
+            continue;
+        }
+        title_parts.push(tokens[i]);
+        i += 1;
+    }
+
+    let title_ja = if title_parts.is_empty() {
+        None
+    } else {
+        Some(title_parts.join(" "))
+    };
+
+    Ok(ParsedWatchArgs {
+        platform,
+        series_id,
+        source_url,
+        title_ja,
+        anilist_id,
+    })
+}
+
+fn parse_streaming_url(
+    raw_url: &str,
+) -> std::result::Result<(&'static str, String, String), &'static str> {
+    let url = reqwest::Url::parse(raw_url).map_err(|_| "链接格式无效")?;
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+
+    if host == "netflix.com" || host.ends_with(".netflix.com") {
+        // 支持 /title/<id>、/watch/<id>、?jbv=<id>
+        let from_query = url
+            .query_pairs()
+            .find(|(k, _)| k == "jbv")
+            .map(|(_, v)| v.to_string())
+            .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()));
+        let from_path = url.path_segments().and_then(|segs| {
+            let v: Vec<&str> = segs.collect();
+            v.windows(2).find_map(|w| {
+                if (w[0] == "title" || w[0] == "watch")
+                    && !w[1].is_empty()
+                    && w[1].chars().all(|c| c.is_ascii_digit())
+                {
+                    Some(w[1].to_string())
+                } else {
+                    None
+                }
+            })
+        });
+        let id = from_query
+            .or(from_path)
+            .ok_or("无法从 Netflix 链接中提取数字剧集 ID")?;
+        return Ok((
+            "netflix",
+            id.clone(),
+            format!("https://www.netflix.com/title/{}", id),
+        ));
+    }
+
+    if host == "amazon.co.jp"
+        || host.ends_with(".amazon.co.jp")
+        || host == "primevideo.com"
+        || host.ends_with(".primevideo.com")
+    {
+        let segs: Vec<&str> = url
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        let asin = segs
+            .windows(2)
+            .find_map(|w| {
+                if matches!(w[0], "detail" | "dp") && !w[1].is_empty() {
+                    Some(w[1].to_string())
+                } else {
+                    None
+                }
+            })
+            .ok_or("无法从 Amazon/Prime Video 链接中提取 ASIN/detail ID")?;
+
+        let canonical_url = if host.contains("primevideo.com") {
+            format!("https://www.primevideo.com/detail/{}", asin)
+        } else {
+            format!("https://www.amazon.co.jp/gp/video/detail/{}", asin)
+        };
+        return Ok(("amazon", asin, canonical_url));
+    }
+
+    Err("仅支持 netflix.com、amazon.co.jp 或 primevideo.com 链接")
+}
+
+async fn handle_watch(
+    bot: &Bot,
+    chat_id: ChatId,
+    state: &AppState,
+    args: &str,
+) -> ResponseResult<()> {
+    let parsed = match parse_watch_args(args) {
+        Ok(p) => p,
+        Err(msg) => {
+            bot.send_message(chat_id, msg).await?;
+            return Ok(());
+        }
+    };
+
+    match state
+        .db
+        .upsert_streaming_watch(
+            parsed.platform,
+            &parsed.series_id,
+            &parsed.source_url,
+            parsed.title_ja.as_deref(),
+            None,
+            parsed.anilist_id,
+            "ja",
+        )
+        .await
+    {
+        Ok(watch) => {
+            trigger_streaming_worker(state);
+            let title_line = watch
+                .title_ja
+                .as_deref()
+                .map(|t| format!("\n📺 番名: <b>{}</b>", html_escape(t)))
+                .unwrap_or_else(|| "\n📺 番名: <i>首次扫描自动识别</i>".to_string());
+            bot.send_message(
+                chat_id,
+                format!(
+                    "✅ 已添加流媒体日字追更 (#<code>{}</code>)\n\
+                    🎬 平台: <code>{}</code>\n\
+                    🆔 ID: <code>{}</code>{}\n\
+                    🔗 <a href=\"{}\">详情页</a>\n\
+                    ⏳ 已通知 Worker 开始检查",
+                    watch.id,
+                    watch.platform,
+                    html_escape(&watch.series_id),
+                    title_line,
+                    crate::bot::text::html_attr_escape(&watch.source_url),
+                ),
+            )
+            .parse_mode(ParseMode::Html)
+            .await?;
+        }
+        Err(e) => {
+            bot.send_message(chat_id, format!("❌ 添加追更失败: {}", e))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_list_watches(bot: &Bot, chat_id: ChatId, state: &AppState) -> ResponseResult<()> {
+    match state.db.list_streaming_watches(false).await {
+        Ok(watches) if watches.is_empty() => {
+            bot.send_message(
+                chat_id,
+                "📭 当前没有 Netflix / Amazon 追更任务\n使用 /watch <链接> 添加",
+            )
+            .await?;
+        }
+        Ok(watches) => {
+            let mut lines = Vec::with_capacity(watches.len());
+            for w in watches {
+                let title = w
+                    .title_ja
+                    .as_deref()
+                    .or(w.title_en.as_deref())
+                    .unwrap_or("待首次识别");
+                let status = match w.last_error.as_deref() {
+                    Some(err) => format!("⚠️ {}", html_escape(err)),
+                    None if w.last_checked_at.is_some() => "✅ 正常".to_string(),
+                    None => "⏳ 待首检".to_string(),
+                };
+                lines.push(format!(
+                    "• #<code>{}</code> [<code>{}</code>] <b>{}</b> (<code>{}</code>) — {}",
+                    w.id,
+                    w.platform,
+                    html_escape(title),
+                    html_escape(&w.series_id),
+                    status
+                ));
+            }
+            bot.send_message(
+                chat_id,
+                format!("🎞 <b>流媒体日字追更列表</b>\n\n{}", lines.join("\n")),
+            )
+            .parse_mode(ParseMode::Html)
+            .await?;
+        }
+        Err(e) => {
+            bot.send_message(chat_id, format!("❌ 查询追更列表失败: {}", e))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_unwatch(
+    bot: &Bot,
+    chat_id: ChatId,
+    state: &AppState,
+    args: &str,
+) -> ResponseResult<()> {
+    let target = args.trim();
+    if target.is_empty() {
+        bot.send_message(chat_id, "用法: /unwatch <追更编号|剧集ID>")
+            .await?;
+        return Ok(());
+    }
+
+    match state.db.remove_streaming_watch(target).await {
+        Ok(Some(w)) => {
+            let label = w.title_ja.as_deref().unwrap_or(&w.series_id);
+            bot.send_message(
+                chat_id,
+                format!(
+                    "✅ 已取消流媒体追更: [<code>{}</code>] <b>{}</b> (#<code>{}</code>)",
+                    w.platform,
+                    html_escape(label),
+                    w.id
+                ),
+            )
+            .parse_mode(ParseMode::Html)
+            .await?;
+        }
+        Ok(None) => {
+            bot.send_message(
+                chat_id,
+                format!("ℹ️ 未找到追更任务: <code>{}</code>", html_escape(target)),
+            )
+            .parse_mode(ParseMode::Html)
+            .await?;
+        }
+        Err(e) => {
+            bot.send_message(chat_id, format!("❌ 取消追更失败: {}", e))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{match_local_subscriptions, parse_sub_args};
+    use super::{match_local_subscriptions, parse_sub_args, parse_watch_args};
     use crate::database::Subscription;
     use chrono::Utc;
+
+    #[test]
+    fn parses_streaming_watch_urls_and_shorthands() {
+        let nf =
+            parse_watch_args("https://www.netflix.com/watch/81726714 葬送のフリーレン -a 154587")
+                .unwrap();
+        assert_eq!(nf.platform, "netflix");
+        assert_eq!(nf.series_id, "81726714");
+        assert_eq!(nf.source_url, "https://www.netflix.com/title/81726714");
+        assert_eq!(nf.title_ja.as_deref(), Some("葬送のフリーレン"));
+        assert_eq!(nf.anilist_id, Some(154587));
+
+        let amzn =
+            parse_watch_args("https://www.amazon.co.jp/gp/video/detail/B0DJ123456/ref=atv_dp")
+                .unwrap();
+        assert_eq!(amzn.platform, "amazon");
+        assert_eq!(amzn.series_id, "B0DJ123456");
+        assert_eq!(
+            amzn.source_url,
+            "https://www.amazon.co.jp/gp/video/detail/B0DJ123456"
+        );
+
+        let short = parse_watch_args("nf 80100172").unwrap();
+        assert_eq!(short.platform, "netflix");
+        assert_eq!(short.series_id, "80100172");
+    }
     #[test]
     fn parses_entry_subscription() {
         let parsed = parse_sub_args("11824").unwrap();

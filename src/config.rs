@@ -22,6 +22,8 @@ pub struct Config {
     pub channel: ChannelConfig,
     #[serde(default)]
     pub goindex: GoIndexConfig,
+    #[serde(default)]
+    pub ingest: IngestConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -158,6 +160,35 @@ fn default_goindex_base_url() -> String {
     "https://subtitle.nanakofansub.workers.dev".to_string()
 }
 
+/// 内部 HTTP 接收服务（供 streaming-worker 拉取追更列表与上报 Netflix/Amazon 日字）
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct IngestConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_ingest_bind")]
+    pub bind: String,
+    #[serde(default)]
+    pub token: String,
+    /// 可选：通知 streaming-worker 立即触发一轮检查的内网 URL（如 http://streaming-worker:8090/trigger）
+    #[serde(default)]
+    pub worker_trigger_url: String,
+}
+
+impl Default for IngestConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: default_ingest_bind(),
+            token: String::new(),
+            worker_trigger_url: String::new(),
+        }
+    }
+}
+
+fn default_ingest_bind() -> String {
+    "0.0.0.0:8080".to_string()
+}
+
 fn default_database_url() -> String {
     "sqlite://data/jimaku_subscriber.db".to_string()
 }
@@ -261,6 +292,22 @@ impl Config {
         if let Some(v) = non_empty("GOINDEX_PASSWORD") {
             self.goindex.password = v;
         }
+        if let Some(v) = non_empty("INGEST_ENABLED") {
+            self.ingest.enabled = parse_bool_env("INGEST_ENABLED", &v)?;
+        }
+        if let Some(v) = non_empty("INGEST_BIND") {
+            self.ingest.bind = v;
+        }
+        if let Some(v) = non_empty("INGEST_TOKEN") {
+            self.ingest.token = v;
+            // 若未显式指定 INGEST_ENABLED=false，配置了 INGEST_TOKEN 即自动启用内网接收端
+            if non_empty("INGEST_ENABLED").is_none() {
+                self.ingest.enabled = true;
+            }
+        }
+        if let Some(v) = non_empty("WORKER_TRIGGER_URL") {
+            self.ingest.worker_trigger_url = v;
+        }
         if let Some(v) = non_empty("SUBSCRIPTION_ANILIST_IDS") {
             self.subscription.anilist_ids = v
                 .split(',')
@@ -310,6 +357,9 @@ impl Config {
             if !(url.starts_with("http://") || url.starts_with("https://")) {
                 anyhow::bail!("GOINDEX_BASE_URL must start with http:// or https://");
             }
+        }
+        if self.ingest.enabled && self.ingest.token.trim().is_empty() {
+            anyhow::bail!("INGEST_TOKEN is required when ingest API is enabled");
         }
         Ok(())
     }

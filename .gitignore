@@ -2,6 +2,8 @@
 /data
 /logs
 /downloads
+/worker-profile
+streaming-worker/node_modules
 .env
 .DS_Store
 .claude/

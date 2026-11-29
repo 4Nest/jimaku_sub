@@ -44,6 +44,9 @@
 | `/sub <作品名> -r NF\|Netflix\|ATX` | 只通知文件名匹配这些关键词的字幕 |
 | `/unsub <作品名\|entry_id>` | 取消订阅 |
 | `/listsubs` | 列出当前动态订阅（每个订阅带管理按钮面板） |
+| `/watch <Netflix\|Amazon链接> [番名] [-a anilist_id]` | 添加 Netflix / Amazon 日字自动追更 |
+| `/watches` | 列出当前流媒体日字追更任务及状态 |
+| `/unwatch <编号\|剧集ID>` | 取消流媒体追更 |
 
 ## 按钮交互
 

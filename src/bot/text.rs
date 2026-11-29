@@ -39,6 +39,26 @@ pub fn new_subtitle_card(sub: &NewSubtitle<'_>) -> String {
                 html_attr_escape(site_url)
             )
         }
+        SubtitleSource::Netflix { title_url } => {
+            format!("<a href=\"{}\">Netflix</a>", html_attr_escape(title_url))
+        }
+        SubtitleSource::Amazon { title_url } => {
+            format!(
+                "<a href=\"{}\">Amazon Prime</a>",
+                html_attr_escape(title_url)
+            )
+        }
+    };
+
+    let link_line = match sub.source {
+        SubtitleSource::Netflix { .. } | SubtitleSource::Amazon { .. } => {
+            format!("🔗 {}", site_link)
+        }
+        _ => format!(
+            "🔗 <a href=\"{}\">下载字幕</a> · {}",
+            html_attr_escape(sub.file_url),
+            site_link
+        ),
     };
 
     format!(
@@ -48,7 +68,7 @@ pub fn new_subtitle_card(sub: &NewSubtitle<'_>) -> String {
         📝 <code>{}</code>\n\
         {}\
         📦 大小: <code>{}</code> · 🕐 {}\n\
-        🔗 <a href=\"{}\">下载字幕</a> · {}\n\n\
+        {}\n\n\
         {}",
         html_escape(display_name),
         japanese_line,
@@ -56,8 +76,7 @@ pub fn new_subtitle_card(sub: &NewSubtitle<'_>) -> String {
         language_line,
         size_str,
         format_time(sub.file_modified),
-        html_attr_escape(sub.file_url),
-        site_link,
+        link_line,
         download_status
     )
 }
@@ -236,6 +255,8 @@ fn channel_body(sub: &ChannelSubtitle<'_>) -> String {
             md_link("jimaku", &format!("https://jimaku.cc/entry/{}", entry_id))
         }
         SubtitleSource::GoIndex { site_url } => md_link("Nanako", site_url),
+        SubtitleSource::Netflix { title_url } => md_link("Netflix", title_url),
+        SubtitleSource::Amazon { title_url } => md_link("Amazon", title_url),
     };
     text.push_str(&format!(" │ 🔗 {}", source_link));
 
@@ -280,7 +301,9 @@ pub fn channel_caption(sub: &ChannelSubtitle<'_>) -> String {
 pub fn channel_link_card(sub: &ChannelSubtitle<'_>) -> String {
     let hint = match sub.source {
         SubtitleSource::Jimaku { .. } => "文件超过发送上限，请从 jimaku 下载",
-        SubtitleSource::GoIndex { .. } => "文件超过发送上限，请从源站下载",
+        SubtitleSource::GoIndex { .. }
+        | SubtitleSource::Netflix { .. }
+        | SubtitleSource::Amazon { .. } => "文件超过发送上限，请从源站下载",
     };
     format!(
         "{}\n⚠️ {}：{}",

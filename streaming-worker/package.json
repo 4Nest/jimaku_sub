@@ -1,0 +1,14 @@
+{
+  "name": "jimaku-streaming-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.52.0",
+    "undici": "^7.8.0"
+  }
+}

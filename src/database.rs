@@ -182,6 +182,43 @@ impl Database {
             .execute(&self.pool)
             .await
             .context("Failed to drop legacy anilist_titles table")?;
+
+        // 流媒体自动追更清单（Netflix / Amazon Prime Video）
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS streaming_watches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL,
+                series_id TEXT NOT NULL,
+                source_url TEXT NOT NULL,
+                title_ja TEXT,
+                title_en TEXT,
+                anilist_id INTEGER,
+                lang_filter TEXT NOT NULL DEFAULT 'ja',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                last_checked_at TEXT,
+                last_error TEXT,
+                UNIQUE(platform, series_id)
+            );
+            CREATE TABLE IF NOT EXISTS streaming_ingested (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL,
+                series_id TEXT NOT NULL,
+                episode_id TEXT NOT NULL,
+                track_key TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(platform, episode_id, track_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_streaming_ingested_series
+                ON streaming_ingested(platform, series_id);
+            "#,
+        )
+        .execute(&self.pool)
+        .await
+        .context("Failed to create streaming tables")?;
+
         info!("Database migration completed");
         Ok(())
     }
@@ -745,6 +782,246 @@ impl Database {
                 },
             )
             .collect())
+    }
+
+    // ---------- 流媒体自动追更（Netflix / Amazon） ----------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_streaming_watch(
+        &self,
+        platform: &str,
+        series_id: &str,
+        source_url: &str,
+        title_ja: Option<&str>,
+        title_en: Option<&str>,
+        anilist_id: Option<i32>,
+        lang_filter: &str,
+    ) -> Result<StreamingWatch> {
+        let now = Utc::now().to_rfc3339();
+        let row: StreamingWatchRow = sqlx::query_as(
+            "INSERT INTO streaming_watches
+             (platform, series_id, source_url, title_ja, title_en, anilist_id, lang_filter, enabled, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+             ON CONFLICT(platform, series_id) DO UPDATE SET
+                source_url = excluded.source_url,
+                title_ja = COALESCE(excluded.title_ja, streaming_watches.title_ja),
+                title_en = COALESCE(excluded.title_en, streaming_watches.title_en),
+                anilist_id = COALESCE(excluded.anilist_id, streaming_watches.anilist_id),
+                lang_filter = excluded.lang_filter,
+                enabled = 1,
+                last_error = NULL
+             RETURNING id, platform, series_id, source_url, title_ja, title_en, anilist_id,
+                       lang_filter, enabled, created_at, last_checked_at, last_error",
+        )
+        .bind(platform)
+        .bind(series_id)
+        .bind(source_url)
+        .bind(title_ja)
+        .bind(title_en)
+        .bind(anilist_id)
+        .bind(lang_filter)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row_to_streaming_watch(row))
+    }
+
+    pub async fn list_streaming_watches(&self, only_enabled: bool) -> Result<Vec<StreamingWatch>> {
+        let sql = if only_enabled {
+            "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
+                    lang_filter, enabled, created_at, last_checked_at, last_error
+             FROM streaming_watches WHERE enabled = 1 ORDER BY id"
+        } else {
+            "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
+                    lang_filter, enabled, created_at, last_checked_at, last_error
+             FROM streaming_watches ORDER BY id"
+        };
+        let rows: Vec<StreamingWatchRow> = sqlx::query_as(sql).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(row_to_streaming_watch).collect())
+    }
+
+    pub async fn remove_streaming_watch(
+        &self,
+        id_or_series: &str,
+    ) -> Result<Option<StreamingWatch>> {
+        let trimmed = id_or_series.trim();
+        let found: Option<StreamingWatchRow> = if let Ok(id) = trimmed.parse::<i64>() {
+            sqlx::query_as(
+                "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
+                        lang_filter, enabled, created_at, last_checked_at, last_error
+                 FROM streaming_watches WHERE id = ? OR series_id = ? LIMIT 1",
+            )
+            .bind(id)
+            .bind(trimmed)
+            .fetch_optional(&self.pool)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
+                        lang_filter, enabled, created_at, last_checked_at, last_error
+                 FROM streaming_watches WHERE series_id = ? LIMIT 1",
+            )
+            .bind(trimmed)
+            .fetch_optional(&self.pool)
+            .await?
+        };
+
+        let Some(row) = found else {
+            return Ok(None);
+        };
+        let watch = row_to_streaming_watch(row);
+        sqlx::query("DELETE FROM streaming_watches WHERE id = ?")
+            .bind(watch.id)
+            .execute(&self.pool)
+            .await?;
+        Ok(Some(watch))
+    }
+
+    pub async fn update_streaming_watch_status(
+        &self,
+        id: i64,
+        title_ja: Option<&str>,
+        title_en: Option<&str>,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE streaming_watches
+             SET title_ja = COALESCE(?, title_ja),
+                 title_en = COALESCE(?, title_en),
+                 last_checked_at = ?,
+                 last_error = ?
+             WHERE id = ?",
+        )
+        .bind(title_ja.filter(|s| !s.trim().is_empty()))
+        .bind(title_en.filter(|s| !s.trim().is_empty()))
+        .bind(Utc::now().to_rfc3339())
+        .bind(last_error.filter(|s| !s.trim().is_empty()))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 某部剧已入库的 episode_id 集合（供 worker 在唤起浏览器前直接跳过已抓过的集数）
+    pub async fn list_ingested_episodes(
+        &self,
+        platform: &str,
+        series_id: &str,
+    ) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT DISTINCT episode_id FROM streaming_ingested
+             WHERE platform = ? AND series_id = ?",
+        )
+        .bind(platform)
+        .bind(series_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(ep,)| ep).collect())
+    }
+
+    pub async fn is_streaming_ingested(
+        &self,
+        platform: &str,
+        episode_id: &str,
+        track_key: &str,
+    ) -> Result<bool> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM streaming_ingested
+             WHERE platform = ? AND episode_id = ? AND track_key = ?",
+        )
+        .bind(platform)
+        .bind(episode_id)
+        .bind(track_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn record_streaming_ingested(
+        &self,
+        platform: &str,
+        series_id: &str,
+        episode_id: &str,
+        track_key: &str,
+        file_name: &str,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "INSERT INTO streaming_ingested
+             (platform, series_id, episode_id, track_key, file_name, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(platform, episode_id, track_key) DO NOTHING",
+        )
+        .bind(platform)
+        .bind(series_id)
+        .bind(episode_id)
+        .bind(track_key)
+        .bind(file_name)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+}
+
+type StreamingWatchRow = (
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i32>,
+    String,
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StreamingWatch {
+    pub id: i64,
+    pub platform: String,
+    pub series_id: String,
+    pub source_url: String,
+    pub title_ja: Option<String>,
+    pub title_en: Option<String>,
+    pub anilist_id: Option<i32>,
+    pub lang_filter: String,
+    pub enabled: bool,
+    pub created_at: String,
+    pub last_checked_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+fn row_to_streaming_watch(row: StreamingWatchRow) -> StreamingWatch {
+    let (
+        id,
+        platform,
+        series_id,
+        source_url,
+        title_ja,
+        title_en,
+        anilist_id,
+        lang_filter,
+        enabled,
+        created_at,
+        last_checked_at,
+        last_error,
+    ) = row;
+    StreamingWatch {
+        id,
+        platform,
+        series_id,
+        source_url,
+        title_ja,
+        title_en,
+        anilist_id,
+        lang_filter,
+        enabled: enabled != 0,
+        created_at,
+        last_checked_at,
+        last_error,
     }
 }
 

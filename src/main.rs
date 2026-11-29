@@ -3,6 +3,7 @@ mod config;
 mod database;
 mod downloader;
 mod goindex;
+mod ingest;
 mod jimaku;
 mod scheduler;
 mod telegram;
@@ -79,10 +80,22 @@ async fn main() -> Result<()> {
         db.clone(),
         downloader.clone(),
         notifier.clone(),
-        channel,
+        channel.clone(),
     ));
 
     let cancel = CancellationToken::new();
+
+    let ingest_state = if config.ingest.enabled {
+        Some(ingest::IngestState {
+            config: config.clone(),
+            db: db.clone(),
+            downloader: downloader.clone(),
+            notifier: notifier.clone(),
+            channel,
+        })
+    } else {
+        None
+    };
 
     let state = AppState {
         db,
@@ -136,6 +149,16 @@ async fn main() -> Result<()> {
         }
     });
 
+    // 启动流媒体内部接收 API（若已启用）
+    let mut ingest_handle = ingest_state.map(|st| {
+        let ingest_cancel = cancel.clone();
+        tokio::spawn(async move {
+            if let Err(e) = ingest::serve(st, ingest_cancel).await {
+                error!("Ingest server error: {}", e);
+            }
+        })
+    });
+
     // 启动 Bot dispatcher
     let mut dispatcher = Dispatcher::builder(dispatcher_bot, handler)
         .dependencies(dptree::deps![state])
@@ -154,6 +177,16 @@ async fn main() -> Result<()> {
             error!("Bot task ended unexpectedly, exiting for restart");
             anyhow::bail!("Bot task ended unexpectedly");
         }
+        _ = async {
+            if let Some(ref mut h) = ingest_handle {
+                let _ = h.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            error!("Ingest server ended unexpectedly, exiting for restart");
+            anyhow::bail!("Ingest server ended unexpectedly");
+        }
         _ = shutdown_signal() => {
             info!("Shutdown signal received, stopping gracefully...");
             cancel.cancel();
@@ -162,6 +195,9 @@ async fn main() -> Result<()> {
             }
             let _ = scheduler_handle.await;
             let _ = bot_handle.await;
+            if let Some(h) = ingest_handle {
+                let _ = h.await;
+            }
             info!("Shutdown complete");
         }
     }
