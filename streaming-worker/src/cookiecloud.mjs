@@ -1,5 +1,7 @@
-// CookieCloud 零依赖客户端：拉取 -> 解密 -> 按域名导出 HTTP Cookie 头 / Playwright cookies
+// CookieCloud 零依赖客户端：拉取（含重试与密文缓存回退） -> 解密 -> 按域名导出 HTTP Cookie 头 / Playwright cookies
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const SLD = new Set(['co', 'com', 'net', 'org', 'gov', 'edu', 'ac', 'ne', 'or']);
@@ -42,50 +44,155 @@ function normalizeSameSite(raw) {
   return 'Lax';
 }
 
+export function parseNetscapeCookies(text) {
+  const out = [];
+  const nowSec = Date.now() / 1000;
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    let httpOnly = false;
+    if (line.startsWith('#HttpOnly_')) {
+      httpOnly = true;
+      line = line.slice('#HttpOnly_'.length);
+    } else if (line.startsWith('#')) {
+      continue;
+    }
+    const parts = line.split('\t');
+    if (parts.length < 7) continue;
+    const [domainRaw, , cookiePath, secureRaw, expRaw, name, value] = parts;
+    if (!domainRaw || !name) continue;
+    const expires = Number(expRaw);
+    if (Number.isFinite(expires) && expires > 0 && expires < nowSec) continue;
+    out.push({
+      name: String(name),
+      value: String(value ?? ''),
+      domain: domainRaw.toLowerCase(),
+      path: String(cookiePath || '/'),
+      secure: String(secureRaw).toUpperCase() === 'TRUE',
+      httpOnly,
+      sameSite: 'Lax',
+      expires: Number.isFinite(expires) && expires > 0 ? expires : -1,
+    });
+  }
+  return out;
+}
+
 export class CookieCloudClient {
-  constructor({ server, uuid, password }) {
+  constructor({ server = '', uuid = '', password = '', cacheDir = '', cookiesFile = '' } = {}) {
     this.server = String(server || '').trim().replace(/\/+$/, '');
     this.uuid = String(uuid || '').trim();
     this.password = String(password || '').trim();
-    if (!this.server || !this.uuid || !this.password) {
-      throw new Error('COOKIECLOUD_SERVER / COOKIECLOUD_UUID / COOKIECLOUD_PASSWORD 均不能为空');
+    this.hasCloud = Boolean(this.server && this.uuid && this.password);
+    this.cookiesFile = String(cookiesFile || '').trim();
+    if (!this.hasCloud && !this.cookiesFile) {
+      throw new Error('必须配置 CookieCloud（COOKIECLOUD_SERVER/UUID/PASSWORD）或本地 COOKIES_FILE');
     }
+    this.cacheFile = cacheDir ? path.join(cacheDir, '.cookiecloud-cache.json') : '';
     this.cache = null;
     this.cacheAt = 0;
   }
 
+  readLocalCookies() {
+    if (!this.cookiesFile || !fs.existsSync(this.cookiesFile)) {
+      return { mtimeIso: '', cookies: [] };
+    }
+    try {
+      const stat = fs.statSync(this.cookiesFile);
+      const text = fs.readFileSync(this.cookiesFile, 'utf8');
+      return { mtimeIso: stat.mtime.toISOString(), cookies: parseNetscapeCookies(text) };
+    } catch (_) {
+      return { mtimeIso: '', cookies: [] };
+    }
+  }
+
   async sync(force = false) {
+    if (!this.hasCloud) {
+      const local = this.readLocalCookies();
+      return { updateTime: local.mtimeIso, cookieData: {} };
+    }
     if (!force && this.cache && Date.now() - this.cacheAt < CACHE_TTL_MS) {
       return this.cache;
     }
-    const res = await fetch(`${this.server}/get/${this.uuid}`, {
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!res.ok) {
-      throw new Error(`CookieCloud HTTP ${res.status}`);
+
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const res = await fetch(`${this.server}/get/${this.uuid}`, {
+          headers: { Connection: 'close' },
+          signal: AbortSignal.timeout(20_000),
+        });
+        if (!res.ok) {
+          throw new Error(`CookieCloud HTTP ${res.status}`);
+        }
+        const rawText = await res.text();
+        const payload = JSON.parse(rawText);
+        if (!payload || !payload.encrypted) {
+          throw new Error('CookieCloud 响应缺少 encrypted 字段');
+        }
+        const decrypted = decryptPayload(payload, this.uuid, this.password);
+        if (this.cacheFile) {
+          try {
+            fs.mkdirSync(path.dirname(this.cacheFile), { recursive: true });
+            fs.writeFileSync(this.cacheFile, rawText, { mode: 0o600 });
+          } catch (_) {}
+        }
+        this.cache = {
+          updateTime: payload.update_time || decrypted.update_time || '',
+          cookieData: decrypted.cookie_data || {},
+        };
+        this.cacheAt = Date.now();
+        return this.cache;
+      } catch (err) {
+        lastErr = err;
+      }
     }
-    const payload = await res.json();
-    if (!payload || !payload.encrypted) {
-      throw new Error('CookieCloud 响应缺少 encrypted 字段');
+
+    // 跨境网络抖动时优先回退内存缓存 -> 磁盘密文缓存 -> 本地 cookies.txt
+    if (this.cache) {
+      console.warn(`[cookiecloud] 拉取失败(${lastErr && lastErr.message})，回退内存缓存`);
+      return this.cache;
     }
-    const decrypted = decryptPayload(payload, this.uuid, this.password);
-    this.cache = {
-      updateTime: payload.update_time || decrypted.update_time || '',
-      cookieData: decrypted.cookie_data || {},
-    };
-    this.cacheAt = Date.now();
-    return this.cache;
+    if (this.cacheFile && fs.existsSync(this.cacheFile)) {
+      try {
+        const payload = JSON.parse(fs.readFileSync(this.cacheFile, 'utf8'));
+        const decrypted = decryptPayload(payload, this.uuid, this.password);
+        console.warn(`[cookiecloud] 拉取失败(${lastErr && lastErr.message})，回退本地密文缓存`);
+        this.cache = {
+          updateTime: payload.update_time || decrypted.update_time || '',
+          cookieData: decrypted.cookie_data || {},
+        };
+        this.cacheAt = Date.now();
+        return this.cache;
+      } catch (_) {}
+    }
+
+    const local = this.readLocalCookies();
+    if (local.cookies.length > 0) {
+      console.warn(`[cookiecloud] 拉取失败(${lastErr && lastErr.message})，回退本地 cookies.txt`);
+      return { updateTime: local.mtimeIso, cookieData: {} };
+    }
+
+    throw lastErr || new Error('CookieCloud 拉取失败');
   }
 
   /**
-   * 按站点根域收集全部有效 Cookie（去重后按优先级排序）
+   * 按站点根域合并本地 cookies.txt 与 CookieCloud 的有效 Cookie（CookieCloud 同名项覆盖旧项）
    */
   async getSiteCookies(domains, force = false) {
-    const { cookieData, updateTime } = await this.sync(force);
     const wantedRoots = new Set(domains.map((d) => registrableDomain(d.toLowerCase())));
-    const nowSec = Date.now() / 1000;
-    const rawList = [];
+    const dedup = new Map();
 
+    // 1) 先载入本地 cookies.txt（兜底与补齐子域会话项）
+    const local = this.readLocalCookies();
+    for (const c of local.cookies) {
+      const cleanDom = c.domain.replace(/^\./, '');
+      if (!cleanDom || !wantedRoots.has(registrableDomain(cleanDom))) continue;
+      dedup.set(`${c.domain}|${c.path}|${c.name}`, c);
+    }
+
+    // 2) 再叠加 CookieCloud 最新同步项（优先级更高）
+    const { cookieData, updateTime } = await this.sync(force);
+    const nowSec = Date.now() / 1000;
     for (const [bucket, list] of Object.entries(cookieData)) {
       if (!Array.isArray(list)) continue;
       for (const c of list) {
@@ -95,9 +202,8 @@ export class CookieCloudClient {
         }
         const dom = String(c.domain || bucket || '').toLowerCase();
         const cleanDom = dom.replace(/^\./, '');
-        if (!cleanDom) continue;
-        if (!wantedRoots.has(registrableDomain(cleanDom))) continue;
-        rawList.push({
+        if (!cleanDom || !wantedRoots.has(registrableDomain(cleanDom))) continue;
+        const normalized = {
           name: String(c.name),
           value: String(c.value ?? ''),
           domain: dom.startsWith('.') ? dom : cleanDom,
@@ -106,15 +212,12 @@ export class CookieCloudClient {
           httpOnly: Boolean(c.httpOnly),
           sameSite: normalizeSameSite(c.sameSite),
           expires: typeof c.expirationDate === 'number' && c.expirationDate > 0 ? c.expirationDate : -1,
-        });
+        };
+        dedup.set(`${normalized.domain}|${normalized.path}|${normalized.name}`, normalized);
       }
     }
 
-    const dedup = new Map();
-    for (const c of rawList) {
-      dedup.set(`${c.domain}|${c.path}|${c.name}`, c);
-    }
-    return { updateTime, cookies: Array.from(dedup.values()) };
+    return { updateTime: updateTime || local.mtimeIso, cookies: Array.from(dedup.values()) };
   }
 
   /**

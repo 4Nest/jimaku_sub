@@ -21,10 +21,14 @@ if (!INGEST_TOKEN) {
   process.exit(1);
 }
 
+const COOKIES_FILE = (process.env.COOKIES_FILE || `${PROFILE_DIR}/cookies.txt`).trim();
+
 const cookieCloud = new CookieCloudClient({
   server: process.env.COOKIECLOUD_SERVER,
   uuid: process.env.COOKIECLOUD_UUID,
   password: process.env.COOKIECLOUD_PASSWORD,
+  cacheDir: PROFILE_DIR,
+  cookiesFile: COOKIES_FILE,
 });
 
 // 某平台认证失效后记录当时的 CookieCloud update_time，待用户重新同步后自动恢复

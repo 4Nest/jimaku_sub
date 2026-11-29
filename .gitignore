@@ -7,3 +7,5 @@ streaming-worker/node_modules
 .env
 .DS_Store
 .claude/
+*.txt
+*.user.js

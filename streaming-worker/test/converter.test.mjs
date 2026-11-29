@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { convertSubtitleToSrt, ttmlToSrt, vttToSrt } from '../src/converter.mjs';
-import { CookieCloudClient } from '../src/cookiecloud.mjs';
+import { CookieCloudClient, parseNetscapeCookies } from '../src/cookiecloud.mjs';
 
 test('vttToSrt preserves Japanese ruby as parentheses and top positioning', () => {
   const vtt = `WEBVTT
@@ -77,7 +77,7 @@ test('CookieCloudClient decrypts CryptoJS Salted__ payload and filters site cook
   const origFetch = globalThis.fetch;
   globalThis.fetch = async () => ({
     ok: true,
-    json: async () => ({ encrypted, update_time: '2026-11-29T00:00:00Z' }),
+    text: async () => JSON.stringify({ encrypted, update_time: '2026-11-29T00:00:00Z' }),
   });
   try {
     const { header, count } = await client.getCookieHeader('https://www.netflix.com/title/81726714', true);
@@ -86,4 +86,17 @@ test('CookieCloudClient decrypts CryptoJS Salted__ payload and filters site cook
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('parseNetscapeCookies parses standard and #HttpOnly_ lines', () => {
+  const sample = `# Netscape HTTP Cookie File
+.netflix.com\tTRUE\t/\tTRUE\t0\tNetflixId\ttok123
+#HttpOnly_.amazon.co.jp\tTRUE\t/\tTRUE\t0\tat-acbjp\tamz456
+`;
+  const list = parseNetscapeCookies(sample);
+  assert.equal(list.length, 2);
+  assert.equal(list[0].domain, '.netflix.com');
+  assert.equal(list[0].httpOnly, false);
+  assert.equal(list[1].domain, '.amazon.co.jp');
+  assert.equal(list[1].httpOnly, true);
 });
