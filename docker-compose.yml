@@ -45,18 +45,15 @@ services:
       retries: 3
       start_period: 60s
 
-  # 日本节点代理 sidecar：仅对 Docker 内网暴露 :7890，不映射公网端口
+  # 日本节点代理 sidecar（gost v3，支持 gost-relay 链式 IPv4->IPv6 转发与双日本节点故障转移，仅内网暴露 :7890）
   proxy:
-    image: metacubex/mihomo:latest
+    build: ./proxy
     container_name: jimaku-proxy
     restart: unless-stopped
-    entrypoint: ["/bin/sh", "/etc/mihomo/entrypoint.sh"]
     environment:
       - PROXY_SUBSCRIPTION_URL=${PROXY_SUBSCRIPTION_URL:-}
       - PROXY_JP_FILTER=${PROXY_JP_FILTER:-日本|JP|Tokyo|Osaka|東京|大阪}
-    volumes:
-      - ./proxy/config.template.yaml:/etc/mihomo/config.template.yaml:ro
-      - ./proxy/entrypoint.sh:/etc/mihomo/entrypoint.sh:ro
+      - PROXY_PORT=7890
 
   # Netflix / Amazon 日字自动抓取 Worker（复用 CookieCloud + 走 proxy 日本节点）
   streaming-worker:
