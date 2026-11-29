@@ -244,18 +244,25 @@ export async function syncNetflixWatch({
     throw new AuthExpiredError('缺少 netflix.com Cookie');
   }
 
+  const chromePath = (process.env.CHROME_EXECUTABLE_PATH || '/usr/bin/google-chrome').trim();
+  const useSystemChrome = Boolean(chromePath && fs.existsSync(chromePath));
+  const useHeadful = useSystemChrome && Boolean(process.env.DISPLAY);
+
   const launchArgs = [
     '--disable-blink-features=AutomationControlled',
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+    '--autoplay-policy=no-user-gesture-required',
+    '--disable-gpu',
     '--no-sandbox',
     '--disable-dev-shm-usage',
   ];
 
   const context = await chromium.launchPersistentContext(nfProfileDir, {
-    headless: true,
+    ...(useSystemChrome ? { executablePath: chromePath } : {}),
+    headless: !useHeadful,
     locale: 'ja-JP',
     timezoneId: 'Asia/Tokyo',
-    userAgent: USER_AGENT,
+    ...(useSystemChrome ? {} : { userAgent: USER_AGENT }),
     proxy: proxyUrl ? { server: proxyUrl } : undefined,
     args: launchArgs,
   });

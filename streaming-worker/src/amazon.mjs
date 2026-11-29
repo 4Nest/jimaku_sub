@@ -204,15 +204,21 @@ async function runAmazonWithSource({
     throw new AuthExpiredError(`来源 ${cookieSource} 缺少 amazon.co.jp / primevideo.com 登录 Cookie`);
   }
 
+  const chromePath = (process.env.CHROME_EXECUTABLE_PATH || '/usr/bin/google-chrome').trim();
+  const useSystemChrome = Boolean(chromePath && fs.existsSync(chromePath));
+  const useHeadful = useSystemChrome && Boolean(process.env.DISPLAY);
+
   const context = await chromium.launchPersistentContext(amznProfileDir, {
-    headless: true,
+    ...(useSystemChrome ? { executablePath: chromePath } : {}),
+    headless: !useHeadful,
     locale: 'ja-JP',
     timezoneId: 'Asia/Tokyo',
-    userAgent: USER_AGENT,
+    ...(useSystemChrome ? {} : { userAgent: USER_AGENT }),
     proxy: proxyUrl ? { server: proxyUrl } : undefined,
     args: [
       '--disable-blink-features=AutomationControlled',
       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--disable-gpu',
       '--no-sandbox',
       '--disable-dev-shm-usage',
     ],

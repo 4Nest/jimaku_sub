@@ -61,6 +61,7 @@ services:
     build: ./streaming-worker
     container_name: jimaku-streaming-worker
     restart: unless-stopped
+    shm_size: "512m"
     depends_on:
       - jimaku-subscriber
       - proxy
