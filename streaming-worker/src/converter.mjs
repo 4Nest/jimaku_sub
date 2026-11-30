@@ -93,27 +93,48 @@ function cleanCueTextForSrt(rawCueText, { keepRuby = true } = {}) {
 
 function mergeAndFormatCuesToSrt(cues) {
   if (!cues || !cues.length) return '';
-  cues.sort((a, b) => a.start - b.start || a.end - b.end);
-  const merged = [];
+  const normalized = [];
   for (const cue of cues) {
-    if (!cue.text) continue;
+    if (!cue || !cue.text) continue;
+    let text = String(cue.text);
+    let isTop = Boolean(cue.isTop);
+    if (text.startsWith('{\\an8}')) {
+      isTop = true;
+      text = text.slice('{\\an8}'.length);
+    }
+    text = text.trim();
+    if (!text) continue;
+    normalized.push({ start: cue.start, end: cue.end, text, isTop });
+  }
+  if (!normalized.length) return '';
+
+  normalized.sort(
+    (a, b) => a.start - b.start || a.end - b.end || (a.isTop === b.isTop ? 0 : a.isTop ? -1 : 1)
+  );
+  const merged = [];
+  for (const cue of normalized) {
     const prev = merged[merged.length - 1];
-    if (prev && Math.abs(prev.start - cue.start) < 0.002 && Math.abs(prev.end - cue.end) < 0.002) {
+    if (
+      prev &&
+      prev.isTop === cue.isTop &&
+      Math.abs(prev.start - cue.start) < 0.002 &&
+      Math.abs(prev.end - cue.end) < 0.002
+    ) {
       const existingLines = prev.text.split('\n');
       for (const l of cue.text.split('\n')) {
         if (!existingLines.includes(l)) existingLines.push(l);
       }
       prev.text = existingLines.join('\n');
     } else {
-      merged.push({ start: cue.start, end: cue.end, text: cue.text });
+      merged.push({ start: cue.start, end: cue.end, text: cue.text, isTop: cue.isTop });
     }
   }
   return (
     merged
-      .map(
-        (c, idx) =>
-          `${idx + 1}\n${secondsToSrtTimestamp(c.start)} --> ${secondsToSrtTimestamp(c.end)}\n${c.text}`
-      )
+      .map((c, idx) => {
+        const body = c.isTop ? `{\\an8}${c.text}` : c.text;
+        return `${idx + 1}\n${secondsToSrtTimestamp(c.start)} --> ${secondsToSrtTimestamp(c.end)}\n${body}`;
+      })
       .join('\n\n') + '\n'
   );
 }
@@ -125,11 +146,21 @@ export function vttToSrt(vttText, options = { keepRuby: true }) {
     .replace(/\r/g, '\n');
   const blocks = normalized.split(/\n{2,}/);
   const cues = [];
+  const topRegions = new Set();
   const timeRe = /((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{1,3})([^\n]*)/;
 
   for (const block of blocks) {
     const trimmed = block.trim();
-    if (!trimmed || /^(?:WEBVTT|NOTE\b|STYLE\b|REGION\b)/i.test(trimmed)) continue;
+    if (!trimmed) continue;
+    if (/^REGION\b/i.test(trimmed)) {
+      const idM = trimmed.match(/\bid:([^\s]+)/i);
+      const vpM = trimmed.match(/\bviewportanchor:\s*[\d.]+%\s*,\s*(\d+(?:\.\d+)?)%/i);
+      if (idM && vpM && parseFloat(vpM[1]) < 45) {
+        topRegions.add(idM[1]);
+      }
+      continue;
+    }
+    if (/^(?:WEBVTT|NOTE\b|STYLE\b)/i.test(trimmed)) continue;
     const lines = trimmed.split('\n');
     let timeLineIdx = -1;
     let timeMatch = null;
@@ -145,13 +176,18 @@ export function vttToSrt(vttText, options = { keepRuby: true }) {
     const startSec = parseVttTimeToSeconds(timeMatch[1]);
     const endSec = parseVttTimeToSeconds(timeMatch[2]);
     const settings = timeMatch[3] || '';
-    const linePosMatch = settings.match(/\bline:(\d+(?:\.\d+)?)%/i);
-    const isTop = linePosMatch && parseFloat(linePosMatch[1]) < 40;
+    const linePctMatch = settings.match(/\bline:(\d+(?:\.\d+)?)%/i);
+    const lineNumMatch = !linePctMatch && settings.match(/\bline:(-?\d+(?:\.\d+)?)(?:,|\s|$)/i);
+    const regionMatch = settings.match(/\bregion:([^\s]+)/i);
+    const isTop = Boolean(
+      (linePctMatch && parseFloat(linePctMatch[1]) < 40) ||
+        (lineNumMatch && parseFloat(lineNumMatch[1]) >= 0 && parseFloat(lineNumMatch[1]) <= 5) ||
+        (regionMatch && topRegions.has(regionMatch[1]))
+    );
     const rawBody = lines.slice(timeLineIdx + 1).join('\n');
-    let text = cleanCueTextForSrt(rawBody, options);
+    const text = cleanCueTextForSrt(rawBody, options);
     if (text) {
-      if (isTop && !text.startsWith('{\\an8}')) text = `{\\an8}${text}`;
-      cues.push({ start: startSec, end: endSec, text });
+      cues.push({ start: startSec, end: endSec, text, isTop });
     }
   }
   return mergeAndFormatCuesToSrt(cues);
@@ -234,6 +270,52 @@ function renderTtmlInline(innerXml, parentStyle, styles, keepRuby) {
   return out;
 }
 
+function parsePercentPair(val) {
+  const m = String(val || '').match(/(-?\d+(?:\.\d+)?)%\s+(-?\d+(?:\.\d+)?)%/);
+  if (!m) return null;
+  return { x: parseFloat(m[1]), y: parseFloat(m[2]) };
+}
+
+/**
+ * 依据 TTML/IMSC1.1 布局属性（writingMode + displayAlign + origin + extent）判定该区域是否应映射为 SRT 顶部 {\an8}：
+ * - 日文竖排（tbrl/tblr/tb）统一映射为 {\an8}，避免遮挡画面底部字幕/画面字（与 Netflix WebVTT / 社区油猴一致）
+ * - 横排 displayAlign="before" 为顶部 {\an8}
+ * - 横排 displayAlign="after" 仅在显式上半区子框（originY + extentY <= 55%）时为 {\an8}，全屏 10%/80% 靠底框为常规底部
+ * - 未指定 displayAlign 时按 originY / extentY 几何中心判断，兼容 Amazon TTMLv2 常见写法
+ */
+function isTopLayoutAttrs(attrs, regionId = '') {
+  const writingMode = String(attrs['tts:writingMode'] || '').toLowerCase();
+  if (writingMode === 'tbrl' || writingMode === 'tblr' || writingMode === 'tb') {
+    return true;
+  }
+
+  const displayAlign = String(attrs['tts:displayAlign'] || '').toLowerCase();
+  const origin = parsePercentPair(attrs['tts:origin']);
+  const extent = parsePercentPair(attrs['tts:extent']);
+
+  if (displayAlign === 'before') return true;
+  if (displayAlign === 'after') {
+    if (origin && extent && origin.y + extent.y <= 55) return true;
+    return false;
+  }
+  if (displayAlign === 'center') {
+    if (origin && extent) return origin.y + extent.y / 2 < 45;
+    if (origin) return origin.y < 45;
+    return false;
+  }
+
+  if (origin && extent) {
+    if (origin.y + extent.y <= 55) return true;
+    if (origin.y >= 55) return false;
+  } else if (origin) {
+    return origin.y < 45;
+  }
+
+  const rid = String(regionId || '').toLowerCase();
+  if (/\b(?:top|before)\b/.test(rid)) return true;
+  return false;
+}
+
 export function ttmlToSrt(xmlText, options = { keepRuby: true }) {
   const keepRuby = options.keepRuby !== false;
   const raw = String(xmlText || '').replace(/^\uFEFF/, '');
@@ -242,6 +324,13 @@ export function ttmlToSrt(xmlText, options = { keepRuby: true }) {
   const tickRate = tickMatch ? parseInt(tickMatch[1], 10) : 10000000;
   const frameRate = frameMatch ? parseFloat(frameMatch[1]) : 24;
 
+  const initialAttrs = {};
+  const initialRe = /<(?:[a-zA-Z0-9_-]+:)?initial\b([^>]*?)\/?>/gi;
+  let im;
+  while ((im = initialRe.exec(raw)) !== null) {
+    Object.assign(initialAttrs, parseXmlAttrs(im[1]));
+  }
+
   const styles = {};
   const styleRe = /<(?:[a-zA-Z0-9_-]+:)?style\b([^>]*?)\/?>/gi;
   let sm;
@@ -249,58 +338,102 @@ export function ttmlToSrt(xmlText, options = { keepRuby: true }) {
     const attrs = parseXmlAttrs(sm[1]);
     const id = attrs['xml:id'] || attrs.id;
     if (!id) continue;
+    const fontStyle = String(attrs['tts:fontStyle'] || '').toLowerCase();
     styles[id] = {
-      italic: attrs['tts:fontStyle'] === 'italic',
-      bold: attrs['tts:fontWeight'] === 'bold',
+      italic: fontStyle === 'italic' || fontStyle === 'oblique',
+      bold: String(attrs['tts:fontWeight'] || '').toLowerCase() === 'bold',
       ruby: attrs['tts:ruby'] === 'text',
+      attrs,
     };
   }
 
   const regionsTop = {};
-  const regionRe = /<(?:[a-zA-Z0-9_-]+:)?region\b([^>]*?)\/?>/gi;
+  const regionBlockRe =
+    /<(?:[a-zA-Z0-9_-]+:)?region\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?region>)/gi;
   let rm;
-  while ((rm = regionRe.exec(raw)) !== null) {
+  while ((rm = regionBlockRe.exec(raw)) !== null) {
     const attrs = parseXmlAttrs(rm[1]);
     const id = attrs['xml:id'] || attrs.id;
     if (!id) continue;
-    const origin = attrs['tts:origin'] || '';
-    const om = origin.match(/\s(\d+(?:\.\d+)?)%/);
-    if (om && parseFloat(om[1]) < 45) {
+    const mergedAttrs = { ...initialAttrs };
+    if (attrs.style && styles[attrs.style]) {
+      Object.assign(mergedAttrs, styles[attrs.style].attrs);
+    }
+    Object.assign(mergedAttrs, attrs);
+    if (rm[2]) {
+      const innerStyleRe = /<(?:[a-zA-Z0-9_-]+:)?style\b([^>]*?)\/?>/gi;
+      let ism;
+      while ((ism = innerStyleRe.exec(rm[2])) !== null) {
+        Object.assign(mergedAttrs, parseXmlAttrs(ism[1]));
+      }
+    }
+    if (isTopLayoutAttrs(mergedAttrs, id)) {
       regionsTop[id] = true;
     }
   }
 
   const bodyAttrsMatch = raw.match(/<(?:[a-zA-Z0-9_-]+:)?body\b([^>]*)>/i);
-  const bodyStyle = bodyAttrsMatch ? parseXmlAttrs(bodyAttrsMatch[1]).style || null : null;
+  const bodyAttrs = bodyAttrsMatch ? parseXmlAttrs(bodyAttrsMatch[1]) : {};
+  const bodyStyle = bodyAttrs.style || null;
+  const bodyRegion = bodyAttrs.region || null;
+
+  // 提取各 <div> 块以继承 div 级 region/style；若无 <div> 则直接扫描全文
+  const divSegments = [];
+  const divRe = /<(?:[a-zA-Z0-9_-]+:)?div\b([^>]*)>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?div>/gi;
+  let dm;
+  while ((dm = divRe.exec(raw)) !== null) {
+    const dAttrs = parseXmlAttrs(dm[1]);
+    divSegments.push({
+      style: dAttrs.style || bodyStyle,
+      region: dAttrs.region || bodyRegion,
+      xml: dm[2],
+    });
+  }
+  if (divSegments.length === 0) {
+    divSegments.push({ style: bodyStyle, region: bodyRegion, xml: raw });
+  }
 
   const cues = [];
   const pRe = /<(?:[a-zA-Z0-9_-]+:)?p\b([^>]*)>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?p>/gi;
-  let pm;
-  while ((pm = pRe.exec(raw)) !== null) {
-    const attrs = parseXmlAttrs(pm[1]);
-    if (!attrs.begin) continue;
-    const startSec = parseTtmlTime(attrs.begin, tickRate, frameRate);
-    const endSec = attrs.end
-      ? parseTtmlTime(attrs.end, tickRate, frameRate)
-      : startSec + (attrs.dur ? parseTtmlTime(attrs.dur, tickRate, frameRate) : 2);
+  for (const seg of divSegments) {
+    pRe.lastIndex = 0;
+    let pm;
+    while ((pm = pRe.exec(seg.xml)) !== null) {
+      const attrs = parseXmlAttrs(pm[1]);
+      if (!attrs.begin) continue;
+      const startSec = parseTtmlTime(attrs.begin, tickRate, frameRate);
+      const endSec = attrs.end
+        ? parseTtmlTime(attrs.end, tickRate, frameRate)
+        : startSec + (attrs.dur ? parseTtmlTime(attrs.dur, tickRate, frameRate) : 2);
 
-    const pStyle = attrs.style || bodyStyle;
-    const pStyleDef = pStyle ? styles[pStyle] : null;
-    let rendered = renderTtmlInline(pm[2], pStyle, styles, keepRuby).trim();
-    const pItalic = attrs['tts:fontStyle'] === 'italic' || Boolean(pStyleDef && pStyleDef.italic);
-    const pBold = attrs['tts:fontWeight'] === 'bold' || Boolean(pStyleDef && pStyleDef.bold);
-    if (pBold && rendered && !rendered.includes('<b>')) rendered = `<b>${rendered}</b>`;
-    if (pItalic && rendered && !rendered.includes('<i>')) rendered = `<i>${rendered}</i>`;
+      const pStyle = attrs.style || seg.style;
+      const pStyleDef = pStyle ? styles[pStyle] : null;
+      let rendered = renderTtmlInline(pm[2], pStyle, styles, keepRuby).trim();
+      const fontStyle = String(attrs['tts:fontStyle'] || '').toLowerCase();
+      const pItalic =
+        fontStyle === 'italic' || fontStyle === 'oblique' || Boolean(pStyleDef && pStyleDef.italic);
+      const pBold =
+        String(attrs['tts:fontWeight'] || '').toLowerCase() === 'bold' ||
+        Boolean(pStyleDef && pStyleDef.bold);
+      if (pBold && rendered && !rendered.includes('<b>')) rendered = `<b>${rendered}</b>`;
+      if (pItalic && rendered && !rendered.includes('<i>')) rendered = `<i>${rendered}</i>`;
 
-    // 合并相邻同类标签 `<i>a</i><i>b</i>` -> `<i>ab</i>`
-    rendered = rendered.replace(/<\/i><i>/g, '').replace(/<\/b><b>/g, '');
+      // 合并相邻同类标签 `<i>a</i><i>b</i>` -> `<i>ab</i>`
+      rendered = rendered.replace(/<\/i><i>/g, '').replace(/<\/b><b>/g, '');
 
-    let text = cleanCueTextForSrt(rendered, { keepRuby });
-    if (!text) continue;
-    if (attrs.region && regionsTop[attrs.region] && !text.startsWith('{\\an8}')) {
-      text = `{\\an8}${text}`;
+      const text = cleanCueTextForSrt(rendered, { keepRuby });
+      if (!text) continue;
+
+      const effRegion = attrs.region || seg.region;
+      const hasInlineLayout = Boolean(
+        attrs['tts:origin'] || attrs['tts:displayAlign'] || attrs['tts:writingMode']
+      );
+      const isTop = hasInlineLayout
+        ? isTopLayoutAttrs({ ...initialAttrs, ...(pStyleDef ? pStyleDef.attrs : {}), ...attrs })
+        : Boolean(effRegion && regionsTop[effRegion]);
+
+      cues.push({ start: startSec, end: endSec, text, isTop });
     }
-    cues.push({ start: startSec, end: endSec, text });
   }
 
   return mergeAndFormatCuesToSrt(cues);

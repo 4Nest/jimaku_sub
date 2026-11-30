@@ -57,6 +57,68 @@ test('ttmlToSrt preserves Amazon TTMLv2 ruby, italic, bold, and top region an8',
   assert.match(srt, /00:00:02,100 --> 00:00:05,250\n\{\\an8\}魔法\(まほう\)使い/);
 });
 
+test('ttmlToSrt distinguishes Netflix IMSC1.1 bottom lrtb vs top/vertical tbrl an8 and deduplicates merged an8', () => {
+  const xml = `<?xml version="1.0" encoding="utf-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tts="http://www.w3.org/ns/ttml#styling" ttp:tickRate="10000000">
+  <head>
+    <styling>
+      <initial tts:extent="80.000% 80.000%" tts:origin="10.000% 10.000%" tts:writingMode="lrtb"/>
+    </styling>
+    <layout>
+      <region xml:id="region0" tts:displayAlign="after" tts:extent="80.000% 80.000%" tts:origin="10.000% 10.000%" tts:writingMode="lrtb"/>
+      <region xml:id="region1" tts:displayAlign="before" tts:extent="80.000% 80.000%" tts:origin="10.000% 10.000%" tts:writingMode="tbrl"/>
+      <region xml:id="region2" tts:displayAlign="before" tts:extent="80.000% 80.000%" tts:origin="10.000% 10.000%" tts:writingMode="lrtb"/>
+      <region xml:id="region3" tts:displayAlign="after" tts:extent="80.000% 80.000%" tts:origin="10.000% 10.000%" tts:writingMode="tbrl"/>
+    </layout>
+  </head>
+  <body>
+    <div>
+      <p begin="10000000t" end="30000000t" region="region1">♪～</p>
+      <p begin="40000000t" end="60000000t" region="region0">通常のセリフ</p>
+      <p begin="70000000t" end="90000000t" region="region2">画面上部テキスト</p>
+      <p begin="100000000t" end="120000000t" region="region3">縦書き1行目</p>
+      <p begin="100000000t" end="120000000t" region="region3">縦書き2行目</p>
+      <p begin="130000000t" end="150000000t" region="region0">下のセリフ</p>
+      <p begin="130000000t" end="150000000t" region="region2">上の注釈</p>
+    </div>
+  </body>
+</tt>`;
+
+  const srt = ttmlToSrt(xml, { keepRuby: true });
+  assert.match(srt, /00:00:01,000 --> 00:00:03,000\n\{\\an8\}♪～/);
+  assert.match(srt, /00:00:04,000 --> 00:00:06,000\n通常のセリフ/);
+  assert.doesNotMatch(srt, /\{\\an8\}通常のセリフ/);
+  assert.match(srt, /00:00:07,000 --> 00:00:09,000\n\{\\an8\}画面上部テキスト/);
+  // 同时间戳双条竖排合并后仅保留一个 {\an8}
+  assert.match(srt, /00:00:10,000 --> 00:00:12,000\n\{\\an8\}縦書き1行目\n縦書き2行目/);
+  // 同时间戳但一上一下应拆分为两条独立 cue
+  assert.match(srt, /00:00:13,000 --> 00:00:15,000\n\{\\an8\}上の注釈/);
+  assert.match(srt, /00:00:13,000 --> 00:00:15,000\n下のセリフ/);
+});
+
+test('vttToSrt handles integer top line numbers and REGION viewportanchor', () => {
+  const vtt = `WEBVTT
+
+REGION
+id:topBox
+viewportanchor:50%,12%
+
+00:00:01.000 --> 00:00:03.000 line:0
+最上段
+
+00:00:04.000 --> 00:00:06.000 line:-1
+最下段
+
+00:00:07.000 --> 00:00:09.000 region:topBox
+リージョン上部
+`;
+  const srt = vttToSrt(vtt, { keepRuby: true });
+  assert.match(srt, /00:00:01,000 --> 00:00:03,000\n\{\\an8\}最上段/);
+  assert.match(srt, /00:00:04,000 --> 00:00:06,000\n最下段/);
+  assert.doesNotMatch(srt, /\{\\an8\}最下段/);
+  assert.match(srt, /00:00:07,000 --> 00:00:09,000\n\{\\an8\}リージョン上部/);
+});
+
 test('parseNetscapeCookies parses standard and #HttpOnly_ lines', () => {
   const sample = `# Netscape HTTP Cookie File
 .netflix.com\tTRUE\t/\tTRUE\t0\tNetflixId\ttok123
