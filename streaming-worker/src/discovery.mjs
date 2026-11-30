@@ -5,6 +5,8 @@ import {
   extractStreamingLinksFromAniList,
   isSeasonalNewAnime,
   normalizeAnimeTitle,
+  parseAmazonGenreIndexHtml,
+  parseNetflixGenreIndexHtml,
 } from './discovery-utils.mjs';
 
 const USER_AGENT =
@@ -49,39 +51,29 @@ async function fetchAniListReleasingSeasonal() {
  * 扫描 Amazon Prime JP 动画分类页，提取「归一化标题 -> ASIN」映射（仅匹配当季新番）
  */
 async function fetchAmazonJpAnimeIndex(cookieStore, dispatcher) {
-  const index = new Map();
   const { header, count } = cookieStore.getCookieHeader('https://www.amazon.co.jp/gp/video/genre/anime');
-  if (count === 0) return index;
+  if (count === 0) return new Map();
   try {
-    const r = await undiciFetch('https://www.amazon.co.jp/gp/video/genre/anime', {
+    const r = await undiciFetch('https://www.amazon.co.jp/gp/video/genre/anime?language=ja_JP', {
       dispatcher,
       headers: { Cookie: header, 'User-Agent': USER_AGENT, 'Accept-Language': 'ja-JP,ja;q=0.9' },
       signal: AbortSignal.timeout(25_000),
     });
-    if (!r.ok) return index;
+    if (!r.ok) return new Map();
     const html = await r.text();
-    // 匹配卡片中 title 与 /gp/video/detail/B0... 的邻近关系
-    for (const m of html.matchAll(/aria-label="([^"]{2,120})"[^>]{0,260}?href="\/gp\/video\/detail\/(B0[A-Z0-9]{8})/g)) {
-      const norm = normalizeAnimeTitle(m[1]);
-      if (norm.length >= 3 && !index.has(norm)) index.set(norm, m[2]);
-    }
-    for (const m of html.matchAll(/"title":"([^"\\]{2,120})"[^}]{0,300}?"titleId":"(B0[A-Z0-9]{8})"/g)) {
-      const norm = normalizeAnimeTitle(m[1]);
-      if (norm.length >= 3 && !index.has(norm)) index.set(norm, m[2]);
-    }
+    return parseAmazonGenreIndexHtml(html);
   } catch (e) {
     console.warn('[discovery] Amazon JP genre scan skipped:', e.message);
+    return new Map();
   }
-  return index;
 }
 
 /**
  * 扫描 Netflix JP 动漫分类页（genre/7424），提取「归一化标题 -> videoId」映射
  */
 async function fetchNetflixJpAnimeIndex(cookieStore, dispatcher) {
-  const index = new Map();
   const { header, count } = cookieStore.getCookieHeader('https://www.netflix.com/browse/genre/7424');
-  if (count === 0) return index;
+  if (count === 0) return new Map();
   try {
     const r = await undiciFetch('https://www.netflix.com/browse/genre/7424', {
       dispatcher,
@@ -89,17 +81,13 @@ async function fetchNetflixJpAnimeIndex(cookieStore, dispatcher) {
       redirect: 'manual',
       signal: AbortSignal.timeout(25_000),
     });
-    if (!r.ok) return index;
+    if (!r.ok) return new Map();
     const html = await r.text();
-    // Netflix falcorCache 中存在 "videoId":81712068 ... "title":"..." 结构
-    for (const m of html.matchAll(/"(\d{7,9})":\{"summary":\{[^}]{0,260}\},"title":\{"\$type":"atom","value":"([^"\\]{2,120})"/g)) {
-      const norm = normalizeAnimeTitle(m[2]);
-      if (norm.length >= 3 && !index.has(norm)) index.set(norm, m[1]);
-    }
+    return parseNetflixGenreIndexHtml(html);
   } catch (e) {
     console.warn('[discovery] Netflix JP genre scan skipped:', e.message);
+    return new Map();
   }
-  return index;
 }
 
 function candidateTitleKeys(media) {

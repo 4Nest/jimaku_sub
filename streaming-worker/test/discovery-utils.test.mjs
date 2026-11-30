@@ -5,6 +5,8 @@ import {
   extractStreamingLinksFromAniList,
   isSeasonalNewAnime,
   normalizeAnimeTitle,
+  parseAmazonGenreIndexHtml,
+  parseNetflixGenreIndexHtml,
 } from '../src/discovery-utils.mjs';
 
 test('isSeasonalNewAnime keeps current seasonal anime and filters finished or long-running shows', () => {
@@ -56,4 +58,14 @@ test('computeRetiredWatchIds retires only stale auto_managed watches outside act
     { id: 3, platform: 'netflix', series_id: '333', auto_managed: false, enabled: true, last_checked_at: oldIso },
   ];
   assert.deepEqual(computeRetiredWatchIds(watches, new Set(['netflix:111']), now, 14), [2]);
+});
+
+test('parseAmazonGenreIndexHtml and parseNetflixGenreIndexHtml parse real catalog snippets', () => {
+  const amzHtml = `<a class="shared-poster-link" href="/-/zh/gp/video/detail/B0HFN74P3W?jic=8" aria-label="劇場版『チェンソーマン レゼ篇』" data-testid="poster-link">`;
+  const amzIdx = parseAmazonGenreIndexHtml(amzHtml);
+  assert.equal(amzIdx.get(normalizeAnimeTitle('劇場版『チェンソーマン レゼ篇』')), 'B0HFN74P3W');
+
+  const nfHtml = `"Show:{\\"videoId\\":81712068}":{"__typename":"Show","videoId":81712068,"title":"薬屋のひとりごと"}`;
+  const nfIdx = parseNetflixGenreIndexHtml(nfHtml);
+  assert.equal(nfIdx.get(normalizeAnimeTitle('薬屋のひとりごと')), '81712068');
 });

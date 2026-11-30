@@ -84,6 +84,54 @@ export function extractStreamingLinksFromAniList(media) {
 }
 
 /**
+ * 从 Amazon Prime JP 动画分类页 HTML 提取「归一化日文番名 -> ASIN」索引
+ */
+export function parseAmazonGenreIndexHtml(html = '') {
+  const index = new Map();
+  const s = String(html || '');
+  // 真实页面结构：<a ... href="/-/zh/gp/video/detail/B0HFN74P3W?..." aria-label="劇場版『チェンソーマン レゼ篇』">
+  for (const m of s.matchAll(/href="(?:\/-\/[^"/]+)?\/gp\/video\/detail\/(B0[A-Z0-9]{8})[^"]*"[^>]{0,200}?aria-label="([^"]{2,140})"/g)) {
+    const norm = normalizeAnimeTitle(m[2]);
+    if (norm.length >= 2 && !index.has(norm)) index.set(norm, m[1]);
+  }
+  // 兼容 aria-label 在 href 前的卡片结构
+  for (const m of s.matchAll(/aria-label="([^"]{2,140})"[^>]{0,260}?href="(?:\/-\/[^"/]+)?\/gp\/video\/detail\/(B0[A-Z0-9]{8})/g)) {
+    const norm = normalizeAnimeTitle(m[1]);
+    if (norm.length >= 2 && !index.has(norm)) index.set(norm, m[2]);
+  }
+  // 兼容内嵌 JSON
+  for (const m of s.matchAll(/"title":"([^"\\]{2,140})"[^}]{0,320}?"titleId":"(B0[A-Z0-9]{8})"/g)) {
+    const norm = normalizeAnimeTitle(m[1]);
+    if (norm.length >= 2 && !index.has(norm)) index.set(norm, m[2]);
+  }
+  return index;
+}
+
+/**
+ * 从 Netflix JP 动漫分类页（genre/7424）HTML/Apollo 缓存提取「归一化标题 -> videoId」索引
+ */
+export function parseNetflixGenreIndexHtml(html = '') {
+  const index = new Map();
+  const s = String(html || '');
+  // 1) Apollo cache JSON: "Show:{\"videoId\":81712068}":{"__typename":"Show",...,"title":"..."}
+  for (const m of s.matchAll(/"Show:\{\\"videoId\\":(\d{7,9})\}"\s*:\s*\{[^{}]{0,600}?"title":"([^"\\]{2,140})"/g)) {
+    const norm = normalizeAnimeTitle(m[2]);
+    if (norm.length >= 2 && !index.has(norm)) index.set(norm, m[1]);
+  }
+  // 2) 非转义 JSON: "videoId":81712068 ... "title":"..."
+  for (const m of s.matchAll(/"__typename":"Show"[^}]{0,220}?"videoId":(\d{7,9})[^}]{0,500}?"title":"([^"\\]{2,140})"/g)) {
+    const norm = normalizeAnimeTitle(m[2]);
+    if (norm.length >= 2 && !index.has(norm)) index.set(norm, m[1]);
+  }
+  // 3) 页面链接 <a aria-label="..." href="/title/81712068"> 或反向
+  for (const m of s.matchAll(/aria-label="([^"]{2,140})"[^>]{0,200}?href="\/(?:watch|title)\/(\d{7,9})/g)) {
+    const norm = normalizeAnimeTitle(m[1]);
+    if (norm.length >= 2 && !index.has(norm)) index.set(norm, m[2]);
+  }
+  return index;
+}
+
+/**
  * 计算哪些 auto_managed 任务已完结并需要自动归档停用
  */
 export function computeRetiredWatchIds(existingWatches, activeKeysSet, nowMs = Date.now(), graceDays = 14) {
