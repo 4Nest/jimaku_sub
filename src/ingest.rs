@@ -73,9 +73,6 @@ struct IngestPayload {
     source_url: String,
     #[serde(default)]
     content_base64: String,
-    /// 静默建基线：仅写入 streaming_ingested 去重，不推送至 Telegram 频道（防止长番历史旧集刷屏）
-    #[serde(default)]
-    silent_baseline: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,35 +100,6 @@ fn default_true_flag() -> bool {
     true
 }
 
-#[derive(Debug, Deserialize)]
-struct AutoSyncItem {
-    platform: String,
-    series_id: String,
-    source_url: String,
-    #[serde(default)]
-    title_ja: Option<String>,
-    #[serde(default)]
-    title_en: Option<String>,
-    #[serde(default)]
-    anilist_id: Option<i32>,
-    #[serde(default)]
-    check_interval_seconds: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AutoSyncPayload {
-    #[serde(default)]
-    upsert: Vec<AutoSyncItem>,
-    /// 已完结或下架的 auto_managed 任务（按 platform + series_id 自动停用）
-    #[serde(default)]
-    retire_ids: Vec<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct IngestedQuery {
-    platform: String,
-}
-
 #[derive(Debug, Serialize)]
 struct IngestResponse {
     status: &'static str,
@@ -148,8 +116,6 @@ pub fn build_router(state: IngestState) -> Router {
     let mut router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/api/watches", get(list_watches))
-        .route("/api/watches/auto-sync", post(auto_sync_watches))
-        .route("/api/ingested", get(list_ingested_for_platform))
         .route("/api/worker-config", get(get_worker_config))
         .route("/api/watches/:id/status", post(update_watch_status))
         .route("/api/ingest", post(ingest_subtitle))
@@ -225,83 +191,6 @@ async fn list_watches(
     Ok(Json(out))
 }
 
-async fn list_ingested_for_platform(
-    State(state): State<IngestState>,
-    headers: HeaderMap,
-    axum::extract::Query(q): axum::extract::Query<IngestedQuery>,
-) -> std::result::Result<Json<Vec<String>>, (StatusCode, String)> {
-    check_auth(&headers, &state.config.ingest.token)
-        .map_err(|s| (s, "unauthorized".to_string()))?;
-    let plat = q.platform.trim().to_ascii_lowercase();
-    let eps = state
-        .db
-        .list_ingested_episodes_for_platform(&plat)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(eps))
-}
-
-async fn auto_sync_watches(
-    State(state): State<IngestState>,
-    headers: HeaderMap,
-    Json(payload): Json<AutoSyncPayload>,
-) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    check_auth(&headers, &state.config.ingest.token)
-        .map_err(|s| (s, "unauthorized".to_string()))?;
-
-    let mut upserted = 0usize;
-    for item in payload.upsert {
-        let plat = item.platform.trim().to_ascii_lowercase();
-        if !matches!(plat.as_str(), "netflix" | "amazon" | "abema" | "tver") {
-            continue;
-        }
-        if item.series_id.trim().is_empty() || item.source_url.trim().is_empty() {
-            continue;
-        }
-        if let Err(e) = state
-            .db
-            .upsert_streaming_watch_ex(
-                &plat,
-                item.series_id.trim(),
-                item.source_url.trim(),
-                item.title_ja.as_deref(),
-                item.title_en.as_deref(),
-                item.anilist_id,
-                "ja",
-                item.check_interval_seconds,
-                true,
-                false,
-            )
-            .await
-        {
-            warn!("auto-sync upsert {}:{} failed: {}", plat, item.series_id, e);
-        } else {
-            upserted += 1;
-        }
-    }
-
-    let mut retired = 0usize;
-    for id in payload.retire_ids {
-        if let Ok(Some(w)) = state.db.get_streaming_watch_by_id(id).await {
-            if w.auto_managed
-                && w.enabled
-                && state
-                    .db
-                    .set_streaming_watch_enabled(id, false)
-                    .await
-                    .unwrap_or(false)
-            {
-                retired += 1;
-            }
-        }
-    }
-
-    Ok(Json(serde_json::json!({
-        "upserted": upserted,
-        "retired": retired
-    })))
-}
-
 async fn get_worker_config(
     State(state): State<IngestState>,
     headers: HeaderMap,
@@ -314,10 +203,7 @@ async fn get_worker_config(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::json!({
-        "worker_interval_seconds": settings.worker_interval_seconds,
-        "tver_enabled": settings.tver_enabled,
-        "auto_discovery_enabled": settings.auto_discovery_enabled,
-        "auto_discovery_dry_run": settings.auto_discovery_dry_run
+        "worker_interval_seconds": settings.worker_interval_seconds
     })))
 }
 
@@ -374,24 +260,6 @@ async fn ingest_subtitle(
     {
         return Ok(Json(IngestResponse {
             status: "duplicate",
-            channel_pushed: false,
-        }));
-    }
-
-    if payload.silent_baseline {
-        state
-            .db
-            .record_streaming_ingested(
-                &platform,
-                &payload.series_id,
-                &payload.episode_id,
-                &payload.track_key,
-                &payload.file_name,
-            )
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        return Ok(Json(IngestResponse {
-            status: "baseline",
             channel_pushed: false,
         }));
     }

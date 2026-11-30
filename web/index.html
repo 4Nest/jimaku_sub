@@ -893,7 +893,7 @@
         <div class="page-head">
           <div>
             <h1>服务总览</h1>
-            <p>实时掌握 5 大字幕通道推送量、调度器心跳与流媒体抓取 Worker 状态</p>
+            <p>实时掌握 6 大字幕通道推送量、调度器心跳与流媒体抓取 Worker 状态</p>
           </div>
           <div class="head-actions">
             <button class="btn" id="btn-refresh-overview" type="button">刷新状态</button>
@@ -911,16 +911,6 @@
           <div class="panel-body">
             <div class="share-bar" id="source-share-bar" aria-hidden="true"></div>
             <div class="source-grid" id="source-bars"></div>
-          </div>
-        </div>
-
-        <div class="panel">
-          <div class="panel-head">
-            <h2 class="panel-title">当季新番自动发现与 TVer 扫描态</h2>
-            <button class="btn btn-sm" id="btn-run-discovery" type="button">立即执行发现体检</button>
-          </div>
-          <div class="panel-body" id="overview-discovery">
-            <div class="muted" style="font-size:13px;">等待 Worker 回传发现报告...</div>
           </div>
         </div>
 
@@ -945,7 +935,7 @@
         <div class="page-head">
           <div>
             <h1>流媒体日字追更</h1>
-            <p>支持 Netflix / Amazon Prime / ABEMA，可为每部番剧设置独立检查周期并热生效</p>
+            <p>支持 Netflix / Amazon Prime / TVer / ABEMA，可设独立检查周期或完结番 ZIP 合集打包</p>
           </div>
           <div class="head-actions">
             <button class="btn" id="btn-refresh-watches" type="button">刷新列表</button>
@@ -1085,30 +1075,6 @@
                 <div class="muted" style="font-size:12.5px;">同步日本地上波 / AT-X 放送字幕目录，按文件名自动去重</div>
               </div>
               <label class="switch" aria-label="开启 GoIndex 放送字幕源"><input type="checkbox" id="src-goindex-enabled" /><span class="slider"></span></label>
-            </div>
-
-            <div class="switch-row">
-              <div>
-                <div style="font-weight:600;">TVer 动画日字免登自动抓取</div>
-                <div class="muted" style="font-size:12.5px;">无需 Cookie，纯 HTTP 自动发现 TVer 动画分类带字幕新集并转 SRT</div>
-              </div>
-              <label class="switch" aria-label="开启 TVer 自动抓取"><input type="checkbox" id="src-tver-enabled" /><span class="slider"></span></label>
-            </div>
-
-            <div class="switch-row">
-              <div>
-                <div style="font-weight:600;">当季新番全自动发现（仅追新番，自动归档完结番）</div>
-                <div class="muted" style="font-size:12.5px;">每 6 小时同步 AniList 当季连载新番并匹配 Netflix JP / Amazon Prime JP，自动过滤完结番与超长老番</div>
-              </div>
-              <label class="switch" aria-label="开启当季新番自动发现"><input type="checkbox" id="src-auto-disc-enabled" /><span class="slider"></span></label>
-            </div>
-
-            <div class="switch-row">
-              <div>
-                <div style="font-weight:600;">自动发现干跑安全模式（Dry-Run）</div>
-                <div class="muted" style="font-size:12.5px;">开启时仅做新番匹配与 TVer 字幕体检、不写入频道推送；确认稳定后关闭此开关即正式推频道</div>
-              </div>
-              <label class="switch" aria-label="开启自动发现干跑模式"><input type="checkbox" id="src-auto-disc-dryrun" /><span class="slider"></span></label>
             </div>
 
             <div class="form-grid" style="margin-top: 18px;">
@@ -1504,7 +1470,7 @@
           <div class="kpi-card">
             <div class="kpi-k"><span>频道累计推送</span><span class="tag ${d.channel_enabled ? 'tag-ok' : 'tag-neutral'}">${d.channel_enabled ? '频道开启' : '未开启'}</span></div>
             <div class="kpi-v">${Number(d.channel_pushed_count || 0).toLocaleString()}</div>
-            <div class="kpi-sub">跨 5 通道自动去重归档</div>
+            <div class="kpi-sub">跨 6 通道自动去重归档</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-k"><span>流媒体追更任务</span><span class="mono dim" style="font-size:11px;">默认 ${fmtIntervalShort(state.workerDefaultInterval)}</span></div>
@@ -1547,26 +1513,6 @@
             <div class="source-card-val">${x.val.toLocaleString()}</div>
           </div>`;
         }).join('');
-
-        const discRep = d.worker_status && d.worker_status.last_discovery_report;
-        const tverRep = d.worker_status && d.worker_status.last_tver_report;
-        const isDry = d.source_settings ? Boolean(d.source_settings.auto_discovery_dry_run) : true;
-        const modeBadge = isDry
-          ? '<span class="tag tag-warn">干跑体检模式（不推频道）</span>'
-          : '<span class="tag tag-ok">正式全自动推送</span>';
-        const discLine = discRep
-          ? `AniList 当季新番 <b>${discRep.seasonal_anime_count}</b> 部 · 命中流媒体 <b>${discRep.matched_count}</b> 部（NF 索引 ${discRep.catalog_index?.netflix || 0} / Amazon 索引 ${discRep.catalog_index?.amazon || 0}）· 上次 ${fmtTime(discRep.at)}`
-          : '尚未运行当季新番发现（点击右上角立即体检）';
-        const tverLine = tverRep
-          ? `TVer 在播带字幕动画 <b>${tverRep.total}</b> 集 · 待抓 ${tverRep.pending} · 本轮提取 <b>${tverRep.fetched}</b> 集 · 上次 ${fmtTime(tverRep.at)}`
-          : 'TVer 尚未扫描';
-        $('overview-discovery').innerHTML = `
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
-            ${modeBadge}
-            <span class="muted" style="font-size:13px;">${discLine}</span>
-          </div>
-          <div class="muted" style="font-size:13px;">${tverLine}</div>
-        `;
 
         const plats = ['netflix', 'amazon', 'abema'];
         const ckMap = (d.cookies && d.cookies.platforms) || {};
@@ -1630,10 +1576,9 @@
         const cadenceHtml = hasCustom
           ? `<button type="button" class="cadence-btn cadence-custom" onclick="openEditWatch(${w.id})" title="点击修改检查周期">${clockSvg}<span>每 ${fmtInterval(w.check_interval_seconds)}</span></button>`
           : `<button type="button" class="cadence-btn cadence-global" onclick="openEditWatch(${w.id})" title="点击设置独立检查周期">${clockSvg}<span>全局 · ${fmtIntervalShort(state.workerDefaultInterval)}</span></button>`;
-        const badges = [
-          w.auto_managed ? '<span class="tag tag-neutral" style="margin-left:6px;">自动追新</span>' : '',
-          w.bundle_zip ? '<span class="tag tag-ok" style="margin-left:6px;">ZIP 合集</span>' : '',
-        ].join('');
+        const badges = w.bundle_zip
+          ? '<span class="tag tag-ok" style="margin-left:6px;">ZIP 合集</span>'
+          : '';
         return `<tr>
           <td class="mono dim">#${w.id}</td>
           <td>${platformTag(w.platform)}</td>
@@ -1772,9 +1717,6 @@
         $('src-goindex-pwd').placeholder = s.goindex_password_set ? '已设置密码（留空保持不变）' : '未设置密码（可留空）';
         $('src-sched-interval').value = s.scheduler_interval_seconds || 300;
         $('src-worker-interval').value = s.worker_interval_seconds || 1200;
-        $('src-tver-enabled').checked = s.tver_enabled !== false;
-        $('src-auto-disc-enabled').checked = s.auto_discovery_enabled !== false;
-        $('src-auto-disc-dryrun').checked = s.auto_discovery_dry_run !== false;
       } catch (e) { toast(e.message, 'err'); }
     }
 
@@ -1874,14 +1816,6 @@
         await api('/web/api/checknow', { method: 'POST', body: '{}' });
         toast('已触发 Jimaku / GoIndex / 流媒体全量检查');
         setTimeout(loadOverview, 1500);
-      } catch (e) { toast(e.message, 'err'); }
-    });
-
-    $('btn-run-discovery').addEventListener('click', async () => {
-      try {
-        await api('/web/api/discovery/run', { method: 'POST', body: '{}' });
-        toast('已触发当季新番发现与 TVer 体检扫描');
-        setTimeout(loadOverview, 3000);
       } catch (e) { toast(e.message, 'err'); }
     });
 
@@ -2003,9 +1937,6 @@
         goindex_base_url: $('src-goindex-url').value.trim(),
         scheduler_interval_seconds: Number($('src-sched-interval').value) || 300,
         worker_interval_seconds: Number($('src-worker-interval').value) || 1200,
-        tver_enabled: $('src-tver-enabled').checked,
-        auto_discovery_enabled: $('src-auto-disc-enabled').checked,
-        auto_discovery_dry_run: $('src-auto-disc-dryrun').checked,
       };
       if ($('src-goindex-pwd').value.trim()) {
         body.goindex_password = $('src-goindex-pwd').value.trim();

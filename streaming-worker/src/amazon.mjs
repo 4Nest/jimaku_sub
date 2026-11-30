@@ -288,32 +288,10 @@ export async function syncAmazonWatch({
 
     const titleJa = watch.title_ja || catalog.title || watch.series_id;
     const alreadySet = new Set(watch.ingested_episodes || []);
-    let pendingItems = catalog.items.filter((it) => !alreadySet.has(it.episodeId));
+    const pendingItems = catalog.items.filter((it) => !alreadySet.has(it.episodeId));
 
     if (pendingItems.length === 0) {
       return { titleJa, fetched: 0, total: catalog.items.length };
-    }
-
-    // 防刷屏基线保护：自动发现的多季/长番首次抓取 (>16 集) 时，历史旧集静默入去重表，仅推送最新 1 集
-    if (watch.auto_managed && !watch.bundle_zip && alreadySet.size === 0 && pendingItems.length > 16) {
-      const older = pendingItems.slice(0, -1);
-      for (const oldItem of older) {
-        await onSubtitle({
-          platform: 'amazon',
-          series_id: watch.series_id,
-          episode_id: oldItem.episodeId,
-          track_key: 'ja[cc]',
-          file_name: `${sanitizeFilename(titleJa)}.S${pad2(oldItem.season)}E${pad2(oldItem.episode, oldItem.digits)}.baseline`,
-          title_ja: titleJa,
-          title_en: watch.title_en || null,
-          anilist_id: watch.anilist_id || null,
-          source_url: watch.source_url,
-          content_base64: '',
-          silent_baseline: true,
-        });
-      }
-      pendingItems = pendingItems.slice(-1);
-      console.log(`[amazon] auto_managed baseline: skipped ${older.length} old eps for ${titleJa}, fetching latest ep`);
     }
 
     // 若详情页尚未自然触发 GetVodPlaybackResources，则从页面脚本或正确的 atv-ps 端点推导

@@ -433,7 +433,6 @@ async fn handle_quick_watch_add(
             draft.anilist_id,
             "ja",
             draft.check_interval_seconds,
-            false,
             draft.bundle_zip,
         )
         .await

@@ -1614,7 +1614,6 @@ async fn handle_watch(
             parsed.anilist_id,
             "ja",
             parsed.check_interval_seconds,
-            false,
             parsed.bundle_zip,
         )
         .await

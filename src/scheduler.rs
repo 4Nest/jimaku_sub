@@ -191,9 +191,6 @@ impl Scheduler {
                 goindex_password: self.config.goindex.password.clone(),
                 scheduler_interval_seconds: self.config.scheduler.interval_seconds.max(60),
                 worker_interval_seconds: 1200,
-                tver_enabled: true,
-                auto_discovery_enabled: true,
-                auto_discovery_dry_run: true,
             });
 
         // 3) Jimaku 轮询（独立容错，不阻断 GoIndex 同步）

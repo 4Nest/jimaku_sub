@@ -223,12 +223,6 @@ impl Database {
             .await?;
         self.ensure_column(
             "streaming_watches",
-            "auto_managed",
-            "INTEGER NOT NULL DEFAULT 0",
-        )
-        .await?;
-        self.ensure_column(
-            "streaming_watches",
             "bundle_zip",
             "INTEGER NOT NULL DEFAULT 0",
         )
@@ -812,14 +806,13 @@ impl Database {
         anilist_id: Option<i32>,
         lang_filter: &str,
         check_interval_seconds: Option<i64>,
-        auto_managed: bool,
         bundle_zip: bool,
     ) -> Result<StreamingWatch> {
         let now = Utc::now().to_rfc3339();
         let row: StreamingWatchRow = sqlx::query_as(
             "INSERT INTO streaming_watches
-             (platform, series_id, source_url, title_ja, title_en, anilist_id, lang_filter, enabled, created_at, check_interval_seconds, auto_managed, bundle_zip)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+             (platform, series_id, source_url, title_ja, title_en, anilist_id, lang_filter, enabled, created_at, check_interval_seconds, bundle_zip)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
              ON CONFLICT(platform, series_id) DO UPDATE SET
                 source_url = excluded.source_url,
                 title_ja = COALESCE(excluded.title_ja, streaming_watches.title_ja),
@@ -828,10 +821,10 @@ impl Database {
                 lang_filter = excluded.lang_filter,
                 check_interval_seconds = COALESCE(excluded.check_interval_seconds, streaming_watches.check_interval_seconds),
                 bundle_zip = CASE WHEN excluded.bundle_zip = 1 THEN 1 ELSE streaming_watches.bundle_zip END,
-                enabled = CASE WHEN excluded.auto_managed = 1 THEN streaming_watches.enabled ELSE 1 END,
-                last_error = CASE WHEN excluded.auto_managed = 1 THEN streaming_watches.last_error ELSE NULL END
+                enabled = 1,
+                last_error = NULL
              RETURNING id, platform, series_id, source_url, title_ja, title_en, anilist_id,
-                       lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds, auto_managed, bundle_zip",
+                       lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds, bundle_zip",
         )
         .bind(platform)
         .bind(series_id)
@@ -842,7 +835,6 @@ impl Database {
         .bind(lang_filter)
         .bind(now)
         .bind(check_interval_seconds)
-        .bind(i64::from(auto_managed))
         .bind(i64::from(bundle_zip))
         .fetch_one(&self.pool)
         .await?;
@@ -852,11 +844,11 @@ impl Database {
     pub async fn list_streaming_watches(&self, only_enabled: bool) -> Result<Vec<StreamingWatch>> {
         let sql = if only_enabled {
             "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
-                    lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds, auto_managed, bundle_zip
+                    lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds, bundle_zip
              FROM streaming_watches WHERE enabled = 1 ORDER BY id"
         } else {
             "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
-                    lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds, auto_managed, bundle_zip
+                    lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds, bundle_zip
              FROM streaming_watches ORDER BY id"
         };
         let rows: Vec<StreamingWatchRow> = sqlx::query_as(sql).fetch_all(&self.pool).await?;
@@ -871,7 +863,7 @@ impl Database {
         let found: Option<StreamingWatchRow> = if let Ok(id) = trimmed.parse::<i64>() {
             sqlx::query_as(
                 "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
-                        lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds, auto_managed, bundle_zip
+                        lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds, bundle_zip
                  FROM streaming_watches WHERE id = ? OR series_id = ? LIMIT 1",
             )
             .bind(id)
@@ -881,7 +873,7 @@ impl Database {
         } else {
             sqlx::query_as(
                 "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
-                        lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds, auto_managed, bundle_zip
+                        lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds, bundle_zip
                  FROM streaming_watches WHERE series_id = ? LIMIT 1",
             )
             .bind(trimmed)
@@ -985,19 +977,10 @@ impl Database {
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn list_ingested_episodes_for_platform(&self, platform: &str) -> Result<Vec<String>> {
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT DISTINCT episode_id FROM streaming_ingested WHERE platform = ?")
-                .bind(platform)
-                .fetch_all(&self.pool)
-                .await?;
-        Ok(rows.into_iter().map(|(ep,)| ep).collect())
-    }
-
     pub async fn get_streaming_watch_by_id(&self, id: i64) -> Result<Option<StreamingWatch>> {
         let row: Option<StreamingWatchRow> = sqlx::query_as(
             "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
-                    lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds, auto_managed, bundle_zip
+                    lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds, bundle_zip
              FROM streaming_watches WHERE id = ?",
         )
         .bind(id)
@@ -1117,9 +1100,6 @@ impl Database {
             goindex_password: cfg.goindex.password.clone(),
             scheduler_interval_seconds: cfg.scheduler.interval_seconds.max(60),
             worker_interval_seconds: default_worker_interval(),
-            tver_enabled: true,
-            auto_discovery_enabled: true,
-            auto_discovery_dry_run: true,
         };
         if let Some((raw,)) = row {
             if let Ok(mut saved) = serde_json::from_str::<SourceSettings>(&raw) {
@@ -1273,10 +1253,6 @@ fn default_worker_interval() -> u64 {
         .unwrap_or(1200)
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SourceSettings {
     pub jimaku_enabled: bool,
@@ -1287,13 +1263,6 @@ pub struct SourceSettings {
     pub scheduler_interval_seconds: u64,
     #[serde(default = "default_worker_interval")]
     pub worker_interval_seconds: u64,
-    #[serde(default = "default_true")]
-    pub tver_enabled: bool,
-    #[serde(default = "default_true")]
-    pub auto_discovery_enabled: bool,
-    /// 干跑模式：开启时仅扫描发现当季新番并做抓取体检，不写入频道推送
-    #[serde(default = "default_true")]
-    pub auto_discovery_dry_run: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1334,7 +1303,6 @@ type StreamingWatchRow = (
     Option<String>,
     Option<i64>,
     i64,
-    i64,
 );
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1353,8 +1321,6 @@ pub struct StreamingWatch {
     pub last_error: Option<String>,
     /// 单条追更自定义检查周期（秒）；None 表示跟随全局 worker_interval_seconds
     pub check_interval_seconds: Option<i64>,
-    /// 是否由当季新番自动发现器托管（完结后可自动归档停用）
-    pub auto_managed: bool,
     /// 完结番手动录入：抓取整部集数后打包为单个 .zip 合集推送到频道
     pub bundle_zip: bool,
 }
@@ -1374,7 +1340,6 @@ fn row_to_streaming_watch(row: StreamingWatchRow) -> StreamingWatch {
         last_checked_at,
         last_error,
         check_interval_seconds,
-        auto_managed,
         bundle_zip,
     ) = row;
     StreamingWatch {
@@ -1391,7 +1356,6 @@ fn row_to_streaming_watch(row: StreamingWatchRow) -> StreamingWatch {
         last_checked_at,
         last_error,
         check_interval_seconds,
-        auto_managed: auto_managed != 0,
         bundle_zip: bundle_zip != 0,
     }
 }
@@ -1662,7 +1626,6 @@ mod tests {
                 None,
                 "ja",
                 Some(600),
-                false,
                 false,
             )
             .await
