@@ -11,6 +11,7 @@ use tracing::debug;
 
 use crate::bot::text::{html_attr_escape, html_escape};
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BtnStyle {
     Default,
@@ -81,13 +82,13 @@ pub fn tg_btn_disabled(label: &str) -> String {
     )
 }
 
-/// 生成内置胶囊按钮行 `<tg-button-row align="left">...</tg-button-row>`
+/// 生成内置胶囊按钮行 `<tg-button-row align="center">...</tg-button-row>`
 pub fn tg_btn_row(buttons: &[String]) -> String {
     if buttons.is_empty() {
         return String::new();
     }
     format!(
-        "<tg-button-row align=\"left\">{}</tg-button-row>",
+        "<tg-button-row align=\"center\">{}</tg-button-row>",
         buttons.join("")
     )
 }
@@ -264,7 +265,7 @@ mod tests {
             tg_btn_cb("删除", "wdely:1", BtnStyle::Danger),
             tg_btn_disabled("1/3"),
         ]);
-        assert!(row.starts_with("<tg-button-row align=\"left\">"));
+        assert!(row.starts_with("<tg-button-row align=\"center\">"));
         assert!(row.contains(
             "<tg-button type=\"callback_data\" style=\"primary\" data=\"nav:check\">立即检查</tg-button>"
         ));

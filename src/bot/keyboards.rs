@@ -138,7 +138,7 @@ pub fn format_interval_cn(sec: i64) -> String {
     }
 }
 
-/// 主控台内置彩色胶囊按钮区（严格 2 列对齐，克制配色）
+/// 主控台内置胶囊按钮区（居中 2 列对齐，克制单色：全部沉稳深灰，绝不花哨）
 pub fn home_buttons_html(webui_url: Option<&str>, webui_pwd: &str) -> String {
     let mut rows = vec![
         tg_btn_row(&[
@@ -157,7 +157,7 @@ pub fn home_buttons_html(webui_url: Option<&str>, webui_pwd: &str) -> String {
 
     let mut web_row = Vec::new();
     if let Some(url) = webui_url.map(str::trim).filter(|s| !s.is_empty()) {
-        web_row.push(tg_btn_url("管理后台 WebUI", url, BtnStyle::Success));
+        web_row.push(tg_btn_url("管理后台 WebUI", url, BtnStyle::Default));
     }
     if !webui_pwd.trim().is_empty() {
         web_row.push(tg_btn_copy("复制密码", webui_pwd.trim(), BtnStyle::Default));
@@ -195,11 +195,7 @@ pub fn sources_buttons_html(
             "Jimaku · 关闭"
         },
         "stog:jimaku",
-        if jimaku_enabled {
-            BtnStyle::Success
-        } else {
-            BtnStyle::Default
-        },
+        BtnStyle::Default,
     );
     let gi_btn = tg_btn_cb(
         if goindex_enabled {
@@ -208,11 +204,7 @@ pub fn sources_buttons_html(
             "GoIndex · 关闭"
         },
         "stog:goindex",
-        if goindex_enabled {
-            BtnStyle::Success
-        } else {
-            BtnStyle::Default
-        },
+        BtnStyle::Default,
     );
     let mut row2 = Vec::new();
     if let Some(url) = webui_url.map(str::trim).filter(|s| !s.is_empty()) {
@@ -230,7 +222,7 @@ pub fn webui_buttons_html(webui_url: Option<&str>, webui_pwd: &str) -> String {
         row1.push(tg_btn_url("打开后台", url, BtnStyle::Primary));
     }
     if !webui_pwd.trim().is_empty() {
-        row1.push(tg_btn_copy("复制密码", webui_pwd.trim(), BtnStyle::Success));
+        row1.push(tg_btn_copy("复制密码", webui_pwd.trim(), BtnStyle::Default));
     }
     let mut row2 = Vec::new();
     if let Some(url) = webui_url.map(str::trim).filter(|s| !s.is_empty()) {
@@ -246,19 +238,16 @@ pub fn webui_buttons_html(webui_url: Option<&str>, webui_pwd: &str) -> String {
 
 /// /help 内置按钮区
 pub fn help_buttons_html(webui_url: Option<&str>) -> String {
-    let mut r1 = vec![
-        tg_btn_cb("流媒体追更", "nav:watches:0", BtnStyle::Primary),
+    let r1 = tg_btn_row(&[
+        tg_btn_cb("流媒体追更", "nav:watches:0", BtnStyle::Default),
         tg_btn_cb("Jimaku 订阅", "nav:subs:0", BtnStyle::Default),
-    ];
+    ]);
     let mut r2 = Vec::new();
     if let Some(url) = webui_url.map(str::trim).filter(|s| !s.is_empty()) {
-        r2.push(tg_btn_url("管理后台", url, BtnStyle::Success));
+        r2.push(tg_btn_url("管理后台", url, BtnStyle::Default));
     }
     r2.push(tg_btn_cb("返回主控台", "nav:home", BtnStyle::Default));
-    if r1.len() > 2 {
-        r1.truncate(2);
-    }
-    format!("{}\n{}", tg_btn_row(&r1), tg_btn_row(&r2))
+    format!("{}\n{}", r1, tg_btn_row(&r2))
 }
 
 /// 分页底部导航行（上一页 / 当前页 disabled / 下一页 + 刷新 / 主控台）
@@ -280,7 +269,7 @@ pub fn pager_buttons_html(prefix: &str, page: usize, total_items: usize) -> Stri
             nav.push(tg_btn_cb(
                 "下一页",
                 &format!("nav:{}:{}", prefix, page + 1),
-                BtnStyle::Primary,
+                BtnStyle::Default,
             ));
         }
         rows.push(tg_btn_row(&nav));
@@ -315,7 +304,7 @@ pub fn watch_detail_buttons_html(watch: &StreamingWatch, confirm_delete: bool) -
     let toggle = if watch.enabled {
         tg_btn_cb("暂停追更", &format!("wtog:{}", watch.id), BtnStyle::Default)
     } else {
-        tg_btn_cb("恢复追更", &format!("wtog:{}", watch.id), BtnStyle::Success)
+        tg_btn_cb("恢复追更", &format!("wtog:{}", watch.id), BtnStyle::Default)
     };
     let row1 = tg_btn_row(&[
         tg_btn_cb(
@@ -334,7 +323,7 @@ pub fn watch_detail_buttons_html(watch: &StreamingWatch, confirm_delete: bool) -
         tg_btn_url("原站页面", &watch.source_url, BtnStyle::Default),
     ]);
     let row3 = tg_btn_row(&[
-        tg_btn_cb("删除追更", &format!("wdel:{}", watch.id), BtnStyle::Danger),
+        tg_btn_cb("删除追更", &format!("wdel:{}", watch.id), BtnStyle::Default),
         tg_btn_cb("返回列表", "nav:watches:0", BtnStyle::Default),
     ]);
     format!("{}\n{}\n{}", row1, row2, row3)
@@ -356,7 +345,7 @@ pub fn subscription_buttons_html(sub: &Subscription, confirm_unsub: bool) -> Str
         tg_btn_cb(
             "开启通知",
             &format!("mute:{}", sub.entry_id),
-            BtnStyle::Success,
+            BtnStyle::Default,
         )
     } else {
         tg_btn_cb("静音", &format!("mute:{}", sub.entry_id), BtnStyle::Default)
@@ -373,11 +362,7 @@ pub fn subscription_buttons_html(sub: &Subscription, confirm_unsub: bool) -> Str
             "发文件 · 关"
         },
         &format!("sfl:{}", sub.entry_id),
-        if sub.send_file {
-            BtnStyle::Success
-        } else {
-            BtnStyle::Default
-        },
+        BtnStyle::Default,
     );
     let row1 = tg_btn_row(&[
         mute_btn,
@@ -389,7 +374,7 @@ pub fn subscription_buttons_html(sub: &Subscription, confirm_unsub: bool) -> Str
         ),
     ]);
     let row2 = tg_btn_row(&[
-        tg_btn_cb("退订", &format!("uns:{}", sub.entry_id), BtnStyle::Danger),
+        tg_btn_cb("退订", &format!("uns:{}", sub.entry_id), BtnStyle::Default),
         tg_btn_cb("返回列表", "nav:subs:0", BtnStyle::Default),
     ]);
     format!("{}\n{}", row1, row2)
@@ -398,9 +383,9 @@ pub fn subscription_buttons_html(sub: &Subscription, confirm_unsub: bool) -> Str
 /// 私聊直发链接的一键追更内置按钮行
 pub fn quick_watch_buttons_html(token: &str, source_url: &str) -> String {
     tg_btn_row(&[
-        tg_btn_cb("加入追更", &format!("wadd:{}", token), BtnStyle::Success),
+        tg_btn_cb("加入追更", &format!("wadd:{}", token), BtnStyle::Primary),
         tg_btn_url("原站页面", source_url, BtnStyle::Default),
-        tg_btn_cb("忽略", &format!("wcan:{}", token), BtnStyle::Danger),
+        tg_btn_cb("忽略", &format!("wcan:{}", token), BtnStyle::Default),
     ])
 }
 
@@ -422,7 +407,7 @@ pub fn entry_selection_buttons_html(token: &str, entries: &[Entry]) -> String {
     rows.push(tg_btn_row(&[tg_btn_cb(
         "取消",
         &format!("sp:{}:-1", token),
-        BtnStyle::Danger,
+        BtnStyle::Default,
     )]));
     rows.join("\n")
 }
@@ -444,7 +429,7 @@ pub fn download_buttons_html(
     ]);
     let mut row2 = Vec::new();
     if let Some(u) = direct_url.filter(|s| !s.is_empty()) {
-        row2.push(tg_btn_url("直链下载", u, BtnStyle::Success));
+        row2.push(tg_btn_url("直链下载", u, BtnStyle::Default));
     }
     if let Some(u) = site_url.filter(|s| !s.is_empty()) {
         row2.push(tg_btn_url("来源页面", u, BtnStyle::Default));
