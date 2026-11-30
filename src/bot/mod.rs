@@ -1,9 +1,10 @@
-//! Telegram Bot 交互层：命令、按钮回调、消息模板与直发链接快捷追更
+//! Telegram Bot 交互层：命令、彩色内嵌按钮回调、Rich Message 模板与直发链接快捷追更
 
 pub mod callbacks;
 pub mod commands;
 pub mod keyboards;
 pub mod text;
+pub mod tg_api;
 
 use std::{
     collections::HashMap,
@@ -12,11 +13,12 @@ use std::{
 };
 
 use anyhow::Result;
-use teloxide::types::{ChatId, LinkPreviewOptions};
+use teloxide::types::ChatId;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use crate::bot::tg_api::TgRichApi;
 use crate::config::Config;
 use crate::database::Database;
 use crate::downloader::Downloader;
@@ -32,6 +34,7 @@ pub struct AppState {
     pub jimaku: Arc<JimakuClient>,
     pub goindex: Option<Arc<GoIndexClient>>,
     pub downloader: Arc<Downloader>,
+    pub rich_api: TgRichApi,
     pub allowed_chat_id: ChatId,
     pub cancel: CancellationToken,
 }
@@ -50,16 +53,11 @@ impl AppState {
             Some(u)
         }
     }
-}
 
-/// Telegram Bot API 7.0+ 禁用网页大图预览，保持私聊卡片紧凑
-pub fn no_link_preview() -> LinkPreviewOptions {
-    LinkPreviewOptions {
-        is_disabled: true,
-        url: None,
-        prefer_small_media: false,
-        prefer_large_media: false,
-        show_above_text: false,
+    pub fn webui_password(&self) -> &str {
+        self.config
+            .webui
+            .effective_password(&self.config.ingest.token)
     }
 }
 

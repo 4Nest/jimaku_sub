@@ -69,11 +69,11 @@ pub fn new_subtitle_card(sub: &NewSubtitle<'_>) -> String {
     format!(
         "🎬 <b>新字幕发布</b>\n\n\
         📺 <b>{}</b>\n\
-        {}\
+        <blockquote>{}\
         📝 <code>{}</code>\n\
         {}\
-        📦 大小: <code>{}</code> · 🕐 {}\n\
-        {}\n\n\
+        📦 <code>{}</code> · 🕐 <code>{}</code>\n\
+        {}</blockquote>\n\
         {}",
         html_escape(display_name),
         japanese_line,
@@ -86,36 +86,34 @@ pub fn new_subtitle_card(sub: &NewSubtitle<'_>) -> String {
     )
 }
 
-/// 单个订阅的管理卡片（/listsubs 与按钮操作后刷新用）
+/// 单个订阅的管理卡片（Rich Message <blockquote> 元数据块）
 pub fn subscription_card(sub: &Subscription) -> String {
     let title = sub.title.as_deref().unwrap_or("未命名订阅");
 
     let keyword_text = if sub.keywords.is_empty() {
-        String::new()
+        "全部文件".to_string()
     } else {
-        format!(
-            "\n🎯 规则: <code>{}</code>",
-            html_escape(&sub.keywords.join("|"))
-        )
+        html_escape(&sub.keywords.join(" | "))
     };
 
     let notify_state = if sub.muted {
-        "🔇 静音"
+        "🔇 已静音"
     } else {
         "🔔 开启"
     };
     let download_state = match sub.auto_download {
         None => "跟随全局",
-        Some(true) => "开",
-        Some(false) => "关",
+        Some(true) => "开启",
+        Some(false) => "关闭",
     };
-    let send_file_state = if sub.send_file { "开" } else { "关" };
+    let send_file_state = if sub.send_file { "开启" } else { "关闭" };
 
     format!(
         "📋 <b>{}</b>\n\
-        Entry ID: <code>{}</code>{}\n\
-        通知: {} · 自动下载: {} · 发文件: {}\n\
-        订阅于 {}",
+        <blockquote>🆔 Entry ID: <code>{}</code>\n\
+        🎯 规则: <code>{}</code>\n\
+        🔔 通知: <b>{}</b> · 📥 下载: <b>{}</b> · 📄 发文件: <b>{}</b>\n\
+        🕐 订阅于 <code>{}</code></blockquote>",
         html_escape(title),
         sub.entry_id,
         keyword_text,

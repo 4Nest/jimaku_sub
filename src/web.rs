@@ -1019,21 +1019,21 @@ fn parse_manual_cookies_input(raw: &str, hint_platform: Option<&str>) -> Vec<Net
 }
 
 #[derive(Serialize)]
-struct PlatformCookieInfo {
-    count: usize,
-    domains: Vec<String>,
-    key_cookies: Vec<String>,
+pub(crate) struct PlatformCookieInfo {
+    pub count: usize,
+    pub domains: Vec<String>,
+    pub key_cookies: Vec<String>,
 }
 
 #[derive(Serialize)]
-struct CookieSummary {
-    file_exists: bool,
-    updated_at: Option<String>,
-    total_cookies: usize,
-    platforms: BTreeMap<String, PlatformCookieInfo>,
+pub(crate) struct CookieSummary {
+    pub file_exists: bool,
+    pub updated_at: Option<String>,
+    pub total_cookies: usize,
+    pub platforms: BTreeMap<String, PlatformCookieInfo>,
 }
 
-fn inspect_cookies_file(path: &Path) -> CookieSummary {
+pub(crate) fn inspect_cookies_file(path: &Path) -> CookieSummary {
     let file_exists = path.exists();
     let updated_at = std::fs::metadata(path)
         .ok()

@@ -103,6 +103,8 @@ async fn main() -> Result<()> {
         None
     };
 
+    let rich_api = bot::tg_api::TgRichApi::new(&config.telegram.bot_token);
+
     let state = AppState {
         db,
         scheduler: scheduler.clone(),
@@ -110,6 +112,7 @@ async fn main() -> Result<()> {
         jimaku,
         goindex,
         downloader,
+        rich_api,
         allowed_chat_id: notifier.chat_id(),
         cancel: cancel.clone(),
     };
@@ -140,23 +143,29 @@ async fn main() -> Result<()> {
         .menu_button(MenuButton::Commands)
         .await;
 
-    // 发送启动通知
-    let _ = notifier
-        .send_message(format!(
-            "🚀 <b>Jimaku 字幕订阅服务已启动</b>\n\n\
-            ⏰ 检查间隔: <code>{}</code> 秒\n\
-            ⬇️ 自动下载: {}\n\
-            📁 下载路径: <code>{}</code>\n\
-            💡 发送 /menu 打开私聊中控台，或直接粘贴 Netflix / Amazon / ABEMA 链接加入追更",
-            state.config.scheduler.interval_seconds,
-            if state.config.download.enabled {
-                "开启"
-            } else {
-                "关闭"
-            },
-            html_escape(&state.config.download.download_path)
-        ))
-        .await;
+    // 发送 Rich Message 启动主控台卡片（附 Bot API 9.4 彩色内嵌按钮）
+    let start_kb = bot::keyboards::home_menu_keyboard(state.webui_url(), state.webui_password());
+    let start_text = format!(
+        "🚀 <b>Jimaku 字幕订阅服务已启动</b>\n\
+        <blockquote>⏰ 检查间隔: <code>{}</code> 秒\n\
+        ⬇️ 自动下载: <b>{}</b> · 📁 <code>{}</code></blockquote>\n\
+        {}",
+        state.config.scheduler.interval_seconds,
+        if state.config.download.enabled {
+            "开启"
+        } else {
+            "关闭"
+        },
+        html_escape(&state.config.download.download_path),
+        bot::commands::build_home_text(&state).await
+    );
+    if let Err(e) = state
+        .rich_api
+        .send_html(state.allowed_chat_id, &start_text, Some(&start_kb), None)
+        .await
+    {
+        warn!("Failed to send rich startup card: {}", e);
+    }
 
     let handler = dptree::entry()
         .branch(

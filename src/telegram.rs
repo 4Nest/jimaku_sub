@@ -63,27 +63,32 @@ impl DocumentSource<'_> {
 #[derive(Clone)]
 pub struct TelegramNotifier {
     bot: ThrottledBot,
+    rich_api: crate::bot::tg_api::TgRichApi,
     chat_id: ChatId,
 }
 impl TelegramNotifier {
     pub fn new(bot_token: impl Into<String>, chat_id: impl Into<String>) -> Result<Self> {
-        let bot = Bot::new(bot_token.into()).throttle(Limits::default());
+        let token = bot_token.into();
+        let rich_api = crate::bot::tg_api::TgRichApi::new(&token);
+        let bot = Bot::new(token).throttle(Limits::default());
         let chat_id_str = chat_id.into();
         let chat_id = chat_id_str
             .parse::<i64>()
             .map(ChatId)
             .context("TELEGRAM_CHAT_ID 必须是数字 chat id（可通过 @userinfobot 获取）")?;
-        Ok(Self { bot, chat_id })
+        Ok(Self {
+            bot,
+            rich_api,
+            chat_id,
+        })
     }
 
     pub async fn notify_new_subtitle(&self, sub: &NewSubtitle<'_>) -> Result<()> {
         let text = crate::bot::text::new_subtitle_card(sub);
-        let keyboard = crate::bot::keyboards::download_keyboard(sub.file_id);
+        let keyboard = crate::bot::keyboards::download_keyboard(sub.file_id, sub.file_name);
 
-        self.bot
-            .send_message(self.chat_id, text)
-            .parse_mode(ParseMode::Html)
-            .reply_markup(keyboard)
+        self.rich_api
+            .send_html(self.chat_id, &text, Some(&keyboard), None)
             .await?;
         info!("Telegram notification sent for {}", sub.file_name);
         Ok(())
