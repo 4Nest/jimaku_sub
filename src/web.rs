@@ -88,6 +88,7 @@ pub fn webui_routes() -> Router<IngestState> {
         .route("/web/api/sources", get(api_get_sources))
         .route("/web/api/sources", put(api_put_sources))
         .route("/web/api/sources/test-goindex", post(api_test_goindex))
+        .route("/web/api/discovery/run", post(api_run_discovery))
         .route(
             "/web/api/cookies",
             get(api_get_cookies).post(api_save_cookies),
@@ -333,6 +334,9 @@ async fn api_overview(
             goindex_password: state.config.goindex.password.clone(),
             scheduler_interval_seconds: state.config.scheduler.interval_seconds.max(60),
             worker_interval_seconds: 1200,
+            tver_enabled: true,
+            auto_discovery_enabled: true,
+            auto_discovery_dry_run: true,
         });
     let worker_status = fetch_worker_status(&state).await;
     let cookies = inspect_cookies_file(Path::new(&state.config.webui.cookies_file));
@@ -633,6 +637,8 @@ struct AddWatchReq {
     #[serde(default)]
     check_interval_seconds: Option<i64>,
     #[serde(default)]
+    bundle_zip: Option<bool>,
+    #[serde(default)]
     trigger_now: Option<bool>,
 }
 
@@ -674,9 +680,11 @@ async fn api_add_watch(
         .filter(|s| !s.is_empty())
         .unwrap_or("ja");
 
+    let bundle_zip = req.bundle_zip.unwrap_or(parsed.bundle_zip);
+
     let watch = state
         .db
-        .upsert_streaming_watch(
+        .upsert_streaming_watch_ex(
             parsed.platform,
             &parsed.series_id,
             &parsed.source_url,
@@ -685,6 +693,8 @@ async fn api_add_watch(
             anilist_id,
             lang_filter,
             check_interval_seconds,
+            false,
+            bundle_zip,
         )
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -726,6 +736,8 @@ struct UpdateWatchReq {
     /// None=不修改, Some(None)=跟随全局, Some(Some(sec))=单条自定义周期
     #[serde(default, deserialize_with = "deserialize_double_option")]
     check_interval_seconds: Option<Option<i64>>,
+    #[serde(default)]
+    bundle_zip: Option<bool>,
 }
 
 async fn api_update_watch(
@@ -749,6 +761,7 @@ async fn api_update_watch(
             req.lang_filter.as_deref(),
             req.enabled,
             req.check_interval_seconds,
+            req.bundle_zip,
         )
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -818,6 +831,9 @@ struct SourceSettingsPublic {
     goindex_password_set: bool,
     scheduler_interval_seconds: u64,
     worker_interval_seconds: u64,
+    tver_enabled: bool,
+    auto_discovery_enabled: bool,
+    auto_discovery_dry_run: bool,
 }
 
 impl From<SourceSettings> for SourceSettingsPublic {
@@ -829,6 +845,9 @@ impl From<SourceSettings> for SourceSettingsPublic {
             goindex_password_set: !s.goindex_password.trim().is_empty(),
             scheduler_interval_seconds: s.scheduler_interval_seconds,
             worker_interval_seconds: s.worker_interval_seconds,
+            tver_enabled: s.tver_enabled,
+            auto_discovery_enabled: s.auto_discovery_enabled,
+            auto_discovery_dry_run: s.auto_discovery_dry_run,
         }
     }
 }
@@ -858,6 +877,12 @@ struct SaveSourcesReq {
     scheduler_interval_seconds: Option<u64>,
     #[serde(default)]
     worker_interval_seconds: Option<u64>,
+    #[serde(default)]
+    tver_enabled: Option<bool>,
+    #[serde(default)]
+    auto_discovery_enabled: Option<bool>,
+    #[serde(default)]
+    auto_discovery_dry_run: Option<bool>,
 }
 
 async fn api_put_sources(
@@ -919,6 +944,13 @@ async fn api_put_sources(
         goindex_password: password,
         scheduler_interval_seconds,
         worker_interval_seconds,
+        tver_enabled: req.tver_enabled.unwrap_or(current.tver_enabled),
+        auto_discovery_enabled: req
+            .auto_discovery_enabled
+            .unwrap_or(current.auto_discovery_enabled),
+        auto_discovery_dry_run: req
+            .auto_discovery_dry_run
+            .unwrap_or(current.auto_discovery_dry_run),
     };
     state
         .db
@@ -930,19 +962,36 @@ async fn api_put_sources(
     trigger_worker_endpoint(
         &state,
         "/config",
-        serde_json::json!({ "interval_seconds": next.worker_interval_seconds }),
+        serde_json::json!({
+            "interval_seconds": next.worker_interval_seconds,
+            "tver_enabled": next.tver_enabled,
+            "auto_discovery_enabled": next.auto_discovery_enabled,
+            "auto_discovery_dry_run": next.auto_discovery_dry_run
+        }),
     )
     .await;
 
     info!(
-        "Updated runtime source settings: jimaku={}, goindex={} ({}), sched={}s, worker={}s",
+        "Updated runtime source settings: jimaku={}, goindex={} ({}), tver={}, auto_disc={}, dry_run={}, sched={}s, worker={}s",
         next.jimaku_enabled,
         next.goindex_enabled,
         next.goindex_base_url,
+        next.tver_enabled,
+        next.auto_discovery_enabled,
+        next.auto_discovery_dry_run,
         next.scheduler_interval_seconds,
         next.worker_interval_seconds
     );
     Ok(Json(SourceSettingsPublic::from(next)))
+}
+
+async fn api_run_discovery(
+    State(state): State<IngestState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    require_auth(&headers, &state).await?;
+    trigger_worker_endpoint(&state, "/discover", serde_json::json!({})).await;
+    Ok(Json(serde_json::json!({ "accepted": true })))
 }
 
 #[derive(Deserialize)]

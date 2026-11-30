@@ -55,6 +55,8 @@
       --plat-jimaku-bg: rgba(61, 55, 168, 0.10);
       --plat-goindex: #8a5406;
       --plat-goindex-bg: rgba(138, 84, 6, 0.10);
+      --plat-tver: #0b6f8a;
+      --plat-tver-bg: rgba(11, 111, 138, 0.10);
 
       --shadow-float: 0 18px 42px rgba(15, 27, 45, 0.18);
 
@@ -110,6 +112,8 @@
       --plat-jimaku-bg: rgba(120, 116, 232, 0.20);
       --plat-goindex: #f7cf78;
       --plat-goindex-bg: rgba(234, 179, 8, 0.19);
+      --plat-tver: #6bd5f0;
+      --plat-tver-bg: rgba(11, 165, 204, 0.20);
 
       --shadow-float: 0 22px 48px rgba(0, 0, 0, 0.52);
     }
@@ -502,7 +506,7 @@
     .share-seg { height: 100%; min-width: 4px; transition: width 320ms ease; }
     .source-grid {
       display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
+      grid-template-columns: repeat(6, minmax(0, 1fr));
       gap: 12px;
     }
     .source-card {
@@ -560,6 +564,7 @@
     .tag-abema { background: var(--plat-abema-bg); color: var(--plat-abema); }
     .tag-jimaku { background: var(--plat-jimaku-bg); color: var(--plat-jimaku); }
     .tag-goindex { background: var(--plat-goindex-bg); color: var(--plat-goindex); }
+    .tag-tver { background: var(--plat-tver-bg); color: var(--plat-tver); }
 
     .cadence-btn {
       appearance: none;
@@ -911,6 +916,16 @@
 
         <div class="panel">
           <div class="panel-head">
+            <h2 class="panel-title">当季新番自动发现与 TVer 扫描态</h2>
+            <button class="btn btn-sm" id="btn-run-discovery" type="button">立即执行发现体检</button>
+          </div>
+          <div class="panel-body" id="overview-discovery">
+            <div class="muted" style="font-size:13px;">等待 Worker 回传发现报告...</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
             <h2 class="panel-title">流媒体平台 Cookie 与就绪态</h2>
             <button class="btn btn-sm" type="button" onclick="switchTab('cookies')">管理 Cookie</button>
           </div>
@@ -939,14 +954,14 @@
 
         <div class="panel">
           <div class="panel-head">
-            <h2 class="panel-title">新增追更任务</h2>
-            <span class="dim" style="font-size:12px;">保留日文 Ruby 括号注音并直推频道</span>
+            <h2 class="panel-title">新增追更或完结番合集打包</h2>
+            <span class="dim" style="font-size:12px;">支持 Netflix / Amazon / TVer / ABEMA，保留 Ruby 注音</span>
           </div>
           <div class="panel-body">
             <form id="watch-add-form" class="form-grid">
               <div class="field col-5">
                 <label class="label" for="w-input">剧集链接或简写</label>
-                <input class="input mono" id="w-input" placeholder="https://www.netflix.com/title/83137344 或 amazon / abema..." required />
+                <input class="input mono" id="w-input" placeholder="https://www.netflix.com/title/... 或 amazon / tver / abema" required />
               </div>
               <div class="field col-3">
                 <label class="label" for="w-title">日文番名（选填）</label>
@@ -967,6 +982,12 @@
               <div class="field col-2">
                 <button class="btn btn-primary" type="submit" style="width:100%;">添加并抓取</button>
               </div>
+              <div class="field col-12">
+                <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+                  <input type="checkbox" id="w-bundle-zip" />
+                  <span>完结番合集打包模式（抓完全部集数后打成单个 <code class="mono">.zip</code> 一次发到频道，推完自动停用）</span>
+                </label>
+              </div>
             </form>
           </div>
         </div>
@@ -978,6 +999,7 @@
               <button class="chip active" type="button" data-plat="all">全部</button>
               <button class="chip" type="button" data-plat="netflix">Netflix</button>
               <button class="chip" type="button" data-plat="amazon">Amazon</button>
+              <button class="chip" type="button" data-plat="tver">TVer</button>
               <button class="chip" type="button" data-plat="abema">ABEMA</button>
             </div>
           </div>
@@ -1063,6 +1085,30 @@
                 <div class="muted" style="font-size:12.5px;">同步日本地上波 / AT-X 放送字幕目录，按文件名自动去重</div>
               </div>
               <label class="switch" aria-label="开启 GoIndex 放送字幕源"><input type="checkbox" id="src-goindex-enabled" /><span class="slider"></span></label>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div style="font-weight:600;">TVer 动画日字免登自动抓取</div>
+                <div class="muted" style="font-size:12.5px;">无需 Cookie，纯 HTTP 自动发现 TVer 动画分类带字幕新集并转 SRT</div>
+              </div>
+              <label class="switch" aria-label="开启 TVer 自动抓取"><input type="checkbox" id="src-tver-enabled" /><span class="slider"></span></label>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div style="font-weight:600;">当季新番全自动发现（仅追新番，自动归档完结番）</div>
+                <div class="muted" style="font-size:12.5px;">每 6 小时同步 AniList 当季连载新番并匹配 Netflix JP / Amazon Prime JP，自动过滤完结番与超长老番</div>
+              </div>
+              <label class="switch" aria-label="开启当季新番自动发现"><input type="checkbox" id="src-auto-disc-enabled" /><span class="slider"></span></label>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div style="font-weight:600;">自动发现干跑安全模式（Dry-Run）</div>
+                <div class="muted" style="font-size:12.5px;">开启时仅做新番匹配与 TVer 字幕体检、不写入频道推送；确认稳定后关闭此开关即正式推频道</div>
+              </div>
+              <label class="switch" aria-label="开启自动发现干跑模式"><input type="checkbox" id="src-auto-disc-dryrun" /><span class="slider"></span></label>
             </div>
 
             <div class="form-grid" style="margin-top: 18px;">
@@ -1199,6 +1245,7 @@
               <button class="chip active" type="button" data-src="all">全部</button>
               <button class="chip" type="button" data-src="netflix">Netflix</button>
               <button class="chip" type="button" data-src="amazon">Amazon</button>
+              <button class="chip" type="button" data-src="tver">TVer</button>
               <button class="chip" type="button" data-src="abema">ABEMA</button>
               <button class="chip" type="button" data-src="goindex">GoIndex</button>
               <button class="chip" type="button" data-src="jimaku">Jimaku</button>
@@ -1251,6 +1298,12 @@
             <button type="button" class="chip" data-sec="86400">24h</button>
           </div>
           <div class="dim" style="font-size:12px;margin-top:6px;">保存后 Worker 会立即重算下次唤醒计划，无需重启容器</div>
+        </div>
+        <div class="field">
+          <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+            <input type="checkbox" id="we-bundle-zip" />
+            <span>完结番合集打包（抓齐集数后打成 .zip 一次发送并停用）</span>
+          </label>
         </div>
       </div>
       <div class="modal-foot">
@@ -1412,6 +1465,7 @@
         netflix: ['Netflix', 'tag-nf'],
         amazon: ['Amazon', 'tag-amzn'],
         abema: ['ABEMA', 'tag-abema'],
+        tver: ['TVer', 'tag-tver'],
         jimaku: ['Jimaku', 'tag-jimaku'],
         goindex: ['GoIndex', 'tag-goindex'],
       }[p] || [p, 'tag-neutral'];
@@ -1475,6 +1529,7 @@
           { key: 'GoIndex', val: st.goindex || 0, color: 'var(--plat-goindex)' },
           { key: 'Netflix', val: st.netflix || 0, color: 'var(--plat-nf)' },
           { key: 'Amazon', val: st.amazon || 0, color: 'var(--plat-amzn)' },
+          { key: 'TVer', val: st.tver || 0, color: 'var(--plat-tver)' },
           { key: 'ABEMA', val: st.abema || 0, color: 'var(--plat-abema)' },
         ];
         const total = items.reduce((acc, x) => acc + x.val, 0);
@@ -1492,6 +1547,26 @@
             <div class="source-card-val">${x.val.toLocaleString()}</div>
           </div>`;
         }).join('');
+
+        const discRep = d.worker_status && d.worker_status.last_discovery_report;
+        const tverRep = d.worker_status && d.worker_status.last_tver_report;
+        const isDry = d.source_settings ? Boolean(d.source_settings.auto_discovery_dry_run) : true;
+        const modeBadge = isDry
+          ? '<span class="tag tag-warn">干跑体检模式（不推频道）</span>'
+          : '<span class="tag tag-ok">正式全自动推送</span>';
+        const discLine = discRep
+          ? `AniList 当季新番 <b>${discRep.seasonal_anime_count}</b> 部 · 命中流媒体 <b>${discRep.matched_count}</b> 部（NF 索引 ${discRep.catalog_index?.netflix || 0} / Amazon 索引 ${discRep.catalog_index?.amazon || 0}）· 上次 ${fmtTime(discRep.at)}`
+          : '尚未运行当季新番发现（点击右上角立即体检）';
+        const tverLine = tverRep
+          ? `TVer 在播带字幕动画 <b>${tverRep.total}</b> 集 · 待抓 ${tverRep.pending} · 本轮提取 <b>${tverRep.fetched}</b> 集 · 上次 ${fmtTime(tverRep.at)}`
+          : 'TVer 尚未扫描';
+        $('overview-discovery').innerHTML = `
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+            ${modeBadge}
+            <span class="muted" style="font-size:13px;">${discLine}</span>
+          </div>
+          <div class="muted" style="font-size:13px;">${tverLine}</div>
+        `;
 
         const plats = ['netflix', 'amazon', 'abema'];
         const ckMap = (d.cookies && d.cookies.platforms) || {};
@@ -1555,11 +1630,15 @@
         const cadenceHtml = hasCustom
           ? `<button type="button" class="cadence-btn cadence-custom" onclick="openEditWatch(${w.id})" title="点击修改检查周期">${clockSvg}<span>每 ${fmtInterval(w.check_interval_seconds)}</span></button>`
           : `<button type="button" class="cadence-btn cadence-global" onclick="openEditWatch(${w.id})" title="点击设置独立检查周期">${clockSvg}<span>全局 · ${fmtIntervalShort(state.workerDefaultInterval)}</span></button>`;
+        const badges = [
+          w.auto_managed ? '<span class="tag tag-neutral" style="margin-left:6px;">自动追新</span>' : '',
+          w.bundle_zip ? '<span class="tag tag-ok" style="margin-left:6px;">ZIP 合集</span>' : '',
+        ].join('');
         return `<tr>
           <td class="mono dim">#${w.id}</td>
           <td>${platformTag(w.platform)}</td>
           <td>
-            <div style="font-weight:600;">${esc(w.title_ja || w.title_en || '待首次识别')}</div>
+            <div style="font-weight:600;">${esc(w.title_ja || w.title_en || '待首次识别')}${badges}</div>
             <div class="mono dim" style="font-size:12px;">
               <a href="${esc(w.source_url)}" target="_blank" rel="noopener">${esc(w.series_id)}</a>
               ${w.anilist_id ? ` · AL:${w.anilist_id}` : ''}
@@ -1597,6 +1676,7 @@
       $('we-title-ja').value = cur.title_ja || '';
       $('we-anilist').value = cur.anilist_id || '';
       $('we-interval').value = cur.check_interval_seconds || '';
+      $('we-bundle-zip').checked = Boolean(cur.bundle_zip);
       syncIntervalPresetChips();
       $('watch-edit-dialog').showModal();
     };
@@ -1692,6 +1772,9 @@
         $('src-goindex-pwd').placeholder = s.goindex_password_set ? '已设置密码（留空保持不变）' : '未设置密码（可留空）';
         $('src-sched-interval').value = s.scheduler_interval_seconds || 300;
         $('src-worker-interval').value = s.worker_interval_seconds || 1200;
+        $('src-tver-enabled').checked = s.tver_enabled !== false;
+        $('src-auto-disc-enabled').checked = s.auto_discovery_enabled !== false;
+        $('src-auto-disc-dryrun').checked = s.auto_discovery_dry_run !== false;
       } catch (e) { toast(e.message, 'err'); }
     }
 
@@ -1794,21 +1877,31 @@
       } catch (e) { toast(e.message, 'err'); }
     });
 
+    $('btn-run-discovery').addEventListener('click', async () => {
+      try {
+        await api('/web/api/discovery/run', { method: 'POST', body: '{}' });
+        toast('已触发当季新番发现与 TVer 体检扫描');
+        setTimeout(loadOverview, 3000);
+      } catch (e) { toast(e.message, 'err'); }
+    });
+
     $('watch-add-form').addEventListener('submit', async (ev) => {
       ev.preventDefault();
       const input = $('w-input').value.trim();
       const title_ja = $('w-title').value.trim() || null;
       const ivRaw = $('w-interval').value.trim();
       const check_interval_seconds = ivRaw ? Number(ivRaw) : null;
+      const bundle_zip = $('w-bundle-zip').checked;
       try {
         const created = await api('/web/api/watches', {
           method: 'POST',
-          body: JSON.stringify({ input, title_ja, check_interval_seconds, trigger_now: true }),
+          body: JSON.stringify({ input, title_ja, check_interval_seconds, bundle_zip, trigger_now: true }),
         });
         $('w-input').value = '';
         $('w-title').value = '';
         $('w-interval').value = '';
-        toast(`已添加 ${created.platform} 追更 #${created.id}，已触发抓取`);
+        $('w-bundle-zip').checked = false;
+        toast(`已添加 ${created.platform} ${bundle_zip ? 'ZIP 合集任务' : '追更'} #${created.id}，已触发抓取`);
         loadWatches();
       } catch (e) { toast(e.message, 'err'); }
     });
@@ -1831,6 +1924,7 @@
         title_ja,
         anilist_id: alRaw ? Number(alRaw) : null,
         check_interval_seconds: ivRaw ? Number(ivRaw) : null,
+        bundle_zip: $('we-bundle-zip').checked,
       };
       try {
         await api(`/web/api/watches/${id}`, { method: 'PATCH', body: JSON.stringify(body) });
@@ -1909,6 +2003,9 @@
         goindex_base_url: $('src-goindex-url').value.trim(),
         scheduler_interval_seconds: Number($('src-sched-interval').value) || 300,
         worker_interval_seconds: Number($('src-worker-interval').value) || 1200,
+        tver_enabled: $('src-tver-enabled').checked,
+        auto_discovery_enabled: $('src-auto-disc-enabled').checked,
+        auto_discovery_dry_run: $('src-auto-disc-dryrun').checked,
       };
       if ($('src-goindex-pwd').value.trim()) {
         body.goindex_password = $('src-goindex-pwd').value.trim();

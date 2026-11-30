@@ -288,21 +288,44 @@ export async function syncAmazonWatch({
 
     const titleJa = watch.title_ja || catalog.title || watch.series_id;
     const alreadySet = new Set(watch.ingested_episodes || []);
-    const pendingItems = catalog.items.filter((it) => !alreadySet.has(it.episodeId));
+    let pendingItems = catalog.items.filter((it) => !alreadySet.has(it.episodeId));
 
     if (pendingItems.length === 0) {
       return { titleJa, fetched: 0, total: catalog.items.length };
     }
 
-    // 若详情页尚未自然触发 GetVodPlaybackResources，则从页面脚本或兜底端点推导
+    // 防刷屏基线保护：自动发现的多季/长番首次抓取 (>16 集) 时，历史旧集静默入去重表，仅推送最新 1 集
+    if (watch.auto_managed && !watch.bundle_zip && alreadySet.size === 0 && pendingItems.length > 16) {
+      const older = pendingItems.slice(0, -1);
+      for (const oldItem of older) {
+        await onSubtitle({
+          platform: 'amazon',
+          series_id: watch.series_id,
+          episode_id: oldItem.episodeId,
+          track_key: 'ja[cc]',
+          file_name: `${sanitizeFilename(titleJa)}.S${pad2(oldItem.season)}E${pad2(oldItem.episode, oldItem.digits)}.baseline`,
+          title_ja: titleJa,
+          title_en: watch.title_en || null,
+          anilist_id: watch.anilist_id || null,
+          source_url: watch.source_url,
+          content_base64: '',
+          silent_baseline: true,
+        });
+      }
+      pendingItems = pendingItems.slice(-1);
+      console.log(`[amazon] auto_managed baseline: skipped ${older.length} old eps for ${titleJa}, fetching latest ep`);
+    }
+
+    // 若详情页尚未自然触发 GetVodPlaybackResources，则从页面脚本或正确的 atv-ps 端点推导
     if (!playbackInfoUrl) {
       await page.waitForTimeout(3000);
     }
     if (!playbackInfoUrl) {
-      const origin = new URL(page.url()).origin;
-      const isJp = origin.includes('amazon.co.jp');
+      const host = new URL(page.url()).hostname;
+      const isJp = host.includes('amazon.co.jp');
+      const apiOrigin = isJp ? 'https://atv-ps-fe.amazon.co.jp' : 'https://atv-ps.primevideo.com';
       const marketplace = isJp ? 'A1VC38T7YXB528' : 'ATVPDKIKX0DER';
-      playbackInfoUrl = `${origin}/cdp/catalog/GetVodPlaybackResources?deviceID=web-${Date.now()}&deviceTypeID=AOAGZA014O5RE&gascEnabled=true&marketplaceID=${marketplace}&uxLocale=ja_JP&firmware=1&playerType=html5&operatingSystemName=Mac+OS+X&resourceUsage=ImmediateConsumption&consumptionType=Streaming&desiredResources=TimedTextUrls&titleId=${encodeURIComponent(
+      playbackInfoUrl = `${apiOrigin}/cdp/catalog/GetVodPlaybackResources?deviceID=web-${Date.now()}&deviceTypeID=AOAGZA014O5RE&gascEnabled=true&marketplaceID=${marketplace}&uxLocale=ja_JP&firmware=1&playerType=html5&operatingSystemName=Mac+OS+X&resourceUsage=ImmediateConsumption&consumptionType=Streaming&desiredResources=TimedTextUrls&titleId=${encodeURIComponent(
         pendingItems[0].episodeId
       )}`;
     }
@@ -326,10 +349,20 @@ export async function syncAmazonWatch({
               },
             }),
           });
-          return r.json();
+          const text = await r.text();
+          try {
+            return JSON.parse(text);
+          } catch (_) {
+            return { _nonJsonStatus: r.status, _snippet: text.slice(0, 120) };
+          }
         },
         { url: playbackInfoUrl, envelope: item.envelope }
       );
+
+      if (subResult && subResult._nonJsonStatus) {
+        console.warn(`[amazon] episode ${item.episodeId} non-JSON response HTTP ${subResult._nonJsonStatus}`);
+        continue;
+      }
 
       if (subResult && subResult.globalError) {
         if (subResult.globalError.code === 'PlaybackEnvelope.Expired') {
@@ -399,6 +432,12 @@ export async function syncAmazonWatch({
 
       await sleep(randomDelayMs());
     }
+
+    // 滚动保活：回写刷新后的 Amazon Cookie
+    try {
+      const freshCookies = await context.cookies();
+      cookieStore.mergeBrowserCookies('amazon', freshCookies);
+    } catch (_) {}
 
     return { titleJa, fetched: fetchedCount, total: catalog.items.length };
   } finally {

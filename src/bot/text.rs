@@ -34,6 +34,7 @@ pub fn new_subtitle_card(sub: &NewSubtitle<'_>) -> String {
         SubtitleSource::Netflix { title_url } => ("Netflix".to_string(), title_url.to_string()),
         SubtitleSource::Amazon { title_url } => ("Amazon Prime".to_string(), title_url.to_string()),
         SubtitleSource::Abema { title_url } => ("ABEMA".to_string(), title_url.to_string()),
+        SubtitleSource::Tver { title_url } => ("TVer".to_string(), title_url.to_string()),
     };
 
     let direct_url = match sub.source {
@@ -254,6 +255,7 @@ fn channel_body(sub: &ChannelSubtitle<'_>) -> String {
         SubtitleSource::Netflix { title_url } => md_link("Netflix", title_url),
         SubtitleSource::Amazon { title_url } => md_link("Amazon", title_url),
         SubtitleSource::Abema { title_url } => md_link("ABEMA", title_url),
+        SubtitleSource::Tver { title_url } => md_link("TVer", title_url),
     };
     text.push_str(&format!(" │ 🔗 {}", source_link));
 
@@ -301,7 +303,8 @@ pub fn channel_link_card(sub: &ChannelSubtitle<'_>) -> String {
         SubtitleSource::GoIndex { .. }
         | SubtitleSource::Netflix { .. }
         | SubtitleSource::Amazon { .. }
-        | SubtitleSource::Abema { .. } => "文件超过发送上限，请从源站下载",
+        | SubtitleSource::Abema { .. }
+        | SubtitleSource::Tver { .. } => "文件超过发送上限，请从源站下载",
     };
     format!(
         "{}\n⚠️ {}：{}",

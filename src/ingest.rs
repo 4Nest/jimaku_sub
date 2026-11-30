@@ -29,6 +29,7 @@ use crate::{
 pub const STREAMING_NETFLIX_ENTRY_ID: i64 = -2;
 pub const STREAMING_AMAZON_ENTRY_ID: i64 = -3;
 pub const STREAMING_ABEMA_ENTRY_ID: i64 = -4;
+pub const STREAMING_TVER_ENTRY_ID: i64 = -5;
 
 #[derive(Clone)]
 pub struct IngestState {
@@ -70,7 +71,65 @@ struct IngestPayload {
     #[serde(default)]
     anilist_id: Option<i32>,
     source_url: String,
+    #[serde(default)]
     content_base64: String,
+    /// 静默建基线：仅写入 streaming_ingested 去重，不推送至 Telegram 频道（防止长番历史旧集刷屏）
+    #[serde(default)]
+    silent_baseline: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct IngestBundlePayload {
+    platform: String,
+    series_id: String,
+    #[serde(default)]
+    watch_id: Option<i64>,
+    episode_ids: Vec<String>,
+    file_name: String,
+    #[serde(default)]
+    title_ja: Option<String>,
+    #[serde(default)]
+    title_en: Option<String>,
+    #[serde(default)]
+    anilist_id: Option<i32>,
+    source_url: String,
+    content_base64: String,
+    /// 合集发送完成后自动停用该完结番追更任务
+    #[serde(default = "default_true_flag")]
+    disable_after_push: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct AutoSyncItem {
+    platform: String,
+    series_id: String,
+    source_url: String,
+    #[serde(default)]
+    title_ja: Option<String>,
+    #[serde(default)]
+    title_en: Option<String>,
+    #[serde(default)]
+    anilist_id: Option<i32>,
+    #[serde(default)]
+    check_interval_seconds: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AutoSyncPayload {
+    #[serde(default)]
+    upsert: Vec<AutoSyncItem>,
+    /// 已完结或下架的 auto_managed 任务（按 platform + series_id 自动停用）
+    #[serde(default)]
+    retire_ids: Vec<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IngestedQuery {
+    platform: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,9 +148,12 @@ pub fn build_router(state: IngestState) -> Router {
     let mut router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/api/watches", get(list_watches))
+        .route("/api/watches/auto-sync", post(auto_sync_watches))
+        .route("/api/ingested", get(list_ingested_for_platform))
         .route("/api/worker-config", get(get_worker_config))
         .route("/api/watches/:id/status", post(update_watch_status))
         .route("/api/ingest", post(ingest_subtitle))
+        .route("/api/ingest-bundle", post(ingest_bundle))
         .route("/api/alert", post(send_alert));
 
     if state.config.webui.enabled {
@@ -99,7 +161,7 @@ pub fn build_router(state: IngestState) -> Router {
     }
 
     router
-        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -163,6 +225,83 @@ async fn list_watches(
     Ok(Json(out))
 }
 
+async fn list_ingested_for_platform(
+    State(state): State<IngestState>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<IngestedQuery>,
+) -> std::result::Result<Json<Vec<String>>, (StatusCode, String)> {
+    check_auth(&headers, &state.config.ingest.token)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let plat = q.platform.trim().to_ascii_lowercase();
+    let eps = state
+        .db
+        .list_ingested_episodes_for_platform(&plat)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(eps))
+}
+
+async fn auto_sync_watches(
+    State(state): State<IngestState>,
+    headers: HeaderMap,
+    Json(payload): Json<AutoSyncPayload>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    check_auth(&headers, &state.config.ingest.token)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+
+    let mut upserted = 0usize;
+    for item in payload.upsert {
+        let plat = item.platform.trim().to_ascii_lowercase();
+        if !matches!(plat.as_str(), "netflix" | "amazon" | "abema" | "tver") {
+            continue;
+        }
+        if item.series_id.trim().is_empty() || item.source_url.trim().is_empty() {
+            continue;
+        }
+        if let Err(e) = state
+            .db
+            .upsert_streaming_watch_ex(
+                &plat,
+                item.series_id.trim(),
+                item.source_url.trim(),
+                item.title_ja.as_deref(),
+                item.title_en.as_deref(),
+                item.anilist_id,
+                "ja",
+                item.check_interval_seconds,
+                true,
+                false,
+            )
+            .await
+        {
+            warn!("auto-sync upsert {}:{} failed: {}", plat, item.series_id, e);
+        } else {
+            upserted += 1;
+        }
+    }
+
+    let mut retired = 0usize;
+    for id in payload.retire_ids {
+        if let Ok(Some(w)) = state.db.get_streaming_watch_by_id(id).await {
+            if w.auto_managed
+                && w.enabled
+                && state
+                    .db
+                    .set_streaming_watch_enabled(id, false)
+                    .await
+                    .unwrap_or(false)
+            {
+                retired += 1;
+            }
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "upserted": upserted,
+        "retired": retired
+    })))
+}
+
 async fn get_worker_config(
     State(state): State<IngestState>,
     headers: HeaderMap,
@@ -175,7 +314,10 @@ async fn get_worker_config(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::json!({
-        "worker_interval_seconds": settings.worker_interval_seconds
+        "worker_interval_seconds": settings.worker_interval_seconds,
+        "tver_enabled": settings.tver_enabled,
+        "auto_discovery_enabled": settings.auto_discovery_enabled,
+        "auto_discovery_dry_run": settings.auto_discovery_dry_run
     })))
 }
 
@@ -215,6 +357,7 @@ async fn ingest_subtitle(
         "netflix" => STREAMING_NETFLIX_ENTRY_ID,
         "amazon" => STREAMING_AMAZON_ENTRY_ID,
         "abema" => STREAMING_ABEMA_ENTRY_ID,
+        "tver" => STREAMING_TVER_ENTRY_ID,
         _ => {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -231,6 +374,24 @@ async fn ingest_subtitle(
     {
         return Ok(Json(IngestResponse {
             status: "duplicate",
+            channel_pushed: false,
+        }));
+    }
+
+    if payload.silent_baseline {
+        state
+            .db
+            .record_streaming_ingested(
+                &platform,
+                &payload.series_id,
+                &payload.episode_id,
+                &payload.track_key,
+                &payload.file_name,
+            )
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        return Ok(Json(IngestResponse {
+            status: "baseline",
             channel_pushed: false,
         }));
     }
@@ -287,6 +448,9 @@ async fn ingest_subtitle(
                 title_url: &payload.source_url,
             },
             "abema" => SubtitleSource::Abema {
+                title_url: &payload.source_url,
+            },
+            "tver" => SubtitleSource::Tver {
                 title_url: &payload.source_url,
             },
             _ => SubtitleSource::Amazon {
@@ -361,6 +525,151 @@ async fn ingest_subtitle(
 
     Ok(Json(IngestResponse {
         status: "ingested",
+        channel_pushed,
+    }))
+}
+
+async fn ingest_bundle(
+    State(state): State<IngestState>,
+    headers: HeaderMap,
+    Json(payload): Json<IngestBundlePayload>,
+) -> std::result::Result<Json<IngestResponse>, (StatusCode, String)> {
+    check_auth(&headers, &state.config.ingest.token)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+
+    let platform = payload.platform.trim().to_ascii_lowercase();
+    let entry_id = match platform.as_str() {
+        "netflix" => STREAMING_NETFLIX_ENTRY_ID,
+        "amazon" => STREAMING_AMAZON_ENTRY_ID,
+        "abema" => STREAMING_ABEMA_ENTRY_ID,
+        "tver" => STREAMING_TVER_ENTRY_ID,
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("unsupported platform: {}", payload.platform),
+            ));
+        }
+    };
+
+    let bytes = BASE64
+        .decode(payload.content_base64.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid base64: {}", e)))?;
+    if bytes.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty zip bundle".to_string()));
+    }
+    if bytes.len() as u64 > MAX_DOCUMENT_SIZE {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "zip bundle exceeds Telegram 48MB limit".to_string(),
+        ));
+    }
+
+    let display_title = payload
+        .title_ja
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(payload.title_en.as_deref().filter(|s| !s.trim().is_empty()))
+        .unwrap_or(&payload.series_id);
+    let file_size = bytes.len() as i64;
+    let dedup_url = format!(
+        "streaming://{}/{}/bundle-{}",
+        platform,
+        payload.series_id,
+        Utc::now().timestamp()
+    );
+
+    if state.config.download.enabled {
+        let local_path = state
+            .downloader
+            .local_path(display_title, &payload.file_name);
+        if let Some(parent) = local_path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let _ = tokio::fs::write(&local_path, &bytes).await;
+    }
+
+    let mut channel_pushed = false;
+    if let Some(ref channel) = state.channel {
+        let source = match platform.as_str() {
+            "netflix" => SubtitleSource::Netflix {
+                title_url: &payload.source_url,
+            },
+            "abema" => SubtitleSource::Abema {
+                title_url: &payload.source_url,
+            },
+            "tver" => SubtitleSource::Tver {
+                title_url: &payload.source_url,
+            },
+            _ => SubtitleSource::Amazon {
+                title_url: &payload.source_url,
+            },
+        };
+        let sub = ChannelSubtitle {
+            japanese_name: payload.title_ja.as_deref().filter(|s| !s.trim().is_empty()),
+            file_name: &payload.file_name,
+            file_size,
+            file_url: &payload.source_url,
+            source,
+            anilist_id: payload.anilist_id,
+            file_modified: Utc::now(),
+        };
+        let caption = channel_caption(&sub);
+        channel
+            .send_subtitle_document(
+                DocumentSource::Memory {
+                    file_name: &payload.file_name,
+                    data: bytes.clone(),
+                },
+                &caption,
+            )
+            .await
+            .map_err(|e| {
+                error!("Failed to push zip bundle {}: {}", payload.file_name, e);
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("telegram channel push failed: {}", e),
+                )
+            })?;
+        let _ = state
+            .db
+            .mark_channel_silent(
+                entry_id,
+                display_title,
+                &payload.file_name,
+                &dedup_url,
+                Some(file_size),
+            )
+            .await;
+        channel_pushed = true;
+        info!(
+            "Ingested & pushed {} zip bundle ({} eps): {}",
+            platform,
+            payload.episode_ids.len(),
+            payload.file_name
+        );
+    }
+
+    for ep_id in &payload.episode_ids {
+        let _ = state
+            .db
+            .record_streaming_ingested(
+                &platform,
+                &payload.series_id,
+                ep_id,
+                "bundle_zip",
+                &payload.file_name,
+            )
+            .await;
+    }
+
+    if payload.disable_after_push {
+        if let Some(wid) = payload.watch_id {
+            let _ = state.db.set_streaming_watch_enabled(wid, false).await;
+        }
+    }
+
+    Ok(Json(IngestResponse {
+        status: "bundled",
         channel_pushed,
     }))
 }

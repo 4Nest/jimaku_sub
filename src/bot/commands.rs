@@ -225,6 +225,7 @@ pub async fn handle_plain_message(_bot: Bot, msg: Message, state: AppState) -> R
             title_ja: parsed.title_ja,
             anilist_id: parsed.anilist_id,
             check_interval_seconds: parsed.check_interval_seconds,
+            bundle_zip: parsed.bundle_zip,
         },
     )
     .await;
@@ -313,11 +314,12 @@ pub async fn build_home_rich_with_note(state: &AppState, status_note: Option<&st
         <li><b>Netflix</b> · <code>{}</code> 条 · Cookie <code>{}</code></li>\
         <li><b>Amazon</b> · <code>{}</code> 条 · Cookie <code>{}</code></li>\
         <li><b>ABEMA</b> · <code>{}</code> 条 · Cookie <code>{}</code></li>\
+        <li><b>TVer</b> · <code>{}</code> 条 · 免登</li>\
         </ul>\
         </details>\
         <hr/>\
         {}\
-        <footer>直接发送 Netflix / Amazon / ABEMA 链接即可一键追更</footer>",
+        <footer>直接发送 Netflix / Amazon / TVer / ABEMA 链接即可一键追更</footer>",
         title_line,
         pushed,
         enabled_watches,
@@ -335,6 +337,7 @@ pub async fn build_home_rich_with_note(state: &AppState, status_note: Option<&st
         amzn_ck,
         stats.abema,
         abema_ck,
+        stats.tver,
         buttons
     )
 }
@@ -525,6 +528,7 @@ pub async fn build_status_rich(state: &AppState) -> anyhow::Result<String> {
         <li><b>Netflix</b> · <code>{}</code> 条</li>\
         <li><b>Amazon</b> · <code>{}</code> 条</li>\
         <li><b>ABEMA</b> · <code>{}</code> 条</li>\
+        <li><b>TVer</b> · <code>{}</code> 条</li>\
         </ul>\
         </details>\
         {}\
@@ -544,6 +548,7 @@ pub async fn build_status_rich(state: &AppState) -> anyhow::Result<String> {
         stats.netflix,
         stats.amazon,
         stats.abema,
+        stats.tver,
         subs_details,
         status_buttons_html(state.webui_url())
     ))
@@ -620,6 +625,7 @@ pub async fn build_watches_list_rich(
             "netflix" => "NF",
             "amazon" => "AMZN",
             "abema" => "ABEMA",
+            "tver" => "TVer",
             other => other,
         };
         let title = truncate(
@@ -1330,6 +1336,7 @@ pub struct ParsedWatchArgs {
     pub title_ja: Option<String>,
     pub anilist_id: Option<i32>,
     pub check_interval_seconds: Option<i64>,
+    pub bundle_zip: bool,
 }
 
 /// 解析周期字符串（支持 `600` / `10m` / `1h` / `1d`，有效范围 60s ~ 7d）
@@ -1380,7 +1387,12 @@ pub fn parse_watch_args(raw: &str) -> std::result::Result<ParsedWatchArgs, &'sta
             "nf" | "netflix" => "netflix",
             "amzn" | "amazon" | "prime" | "pv" => "amazon",
             "abema" | "abm" => "abema",
-            _ => return Err("请提供 Netflix / Amazon / ABEMA 链接，或以 nf / amzn / abema 开头"),
+            "tver" | "tv" => "tver",
+            _ => {
+                return Err(
+                    "请提供 Netflix / Amazon / TVer / ABEMA 链接，或以 nf / amzn / tver / abema 开头",
+                );
+            }
         };
         if tokens.len() < 2 {
             return Err("缺少剧集 ID 或链接");
@@ -1409,6 +1421,14 @@ pub fn parse_watch_args(raw: &str) -> std::result::Result<ParsedWatchArgs, &'sta
                 asin.to_string(),
                 format!("https://www.amazon.co.jp/gp/video/detail/{}", asin),
             )
+        } else if platform == "tver" {
+            let id = tokens[1].trim();
+            let url = if id.starts_with("ep") {
+                format!("https://tver.jp/episodes/{}", id)
+            } else {
+                format!("https://tver.jp/series/{}", id)
+            };
+            ("tver", id.to_string(), url)
         } else {
             let id = tokens[1].trim();
             let url = if id.contains("_s") && id.contains("_p") {
@@ -1424,6 +1444,7 @@ pub fn parse_watch_args(raw: &str) -> std::result::Result<ParsedWatchArgs, &'sta
     let mut title_parts: Vec<&str> = Vec::new();
     let mut anilist_id: Option<i32> = None;
     let mut check_interval_seconds: Option<i64> = None;
+    let mut bundle_zip = false;
     let mut i = idx;
     while i < tokens.len() {
         if (tokens[i] == "-a" || tokens[i] == "--anilist") && i + 1 < tokens.len() {
@@ -1437,6 +1458,11 @@ pub fn parse_watch_args(raw: &str) -> std::result::Result<ParsedWatchArgs, &'sta
                     .ok_or("检查周期格式无效（支持如 300 / 10m / 1h / 1d，范围 60s~7d）")?,
             );
             i += 2;
+            continue;
+        }
+        if matches!(tokens[i], "-z" | "--zip" | "--bundle") {
+            bundle_zip = true;
+            i += 1;
             continue;
         }
         title_parts.push(tokens[i]);
@@ -1456,6 +1482,7 @@ pub fn parse_watch_args(raw: &str) -> std::result::Result<ParsedWatchArgs, &'sta
         title_ja,
         anilist_id,
         check_interval_seconds,
+        bundle_zip,
     })
 }
 
@@ -1540,7 +1567,25 @@ pub fn parse_streaming_url(
         return Err("无法从 ABEMA 链接中提取 /video/title/<id> 或 /video/episode/<id>");
     }
 
-    Err("仅支持 netflix.com、amazon.co.jp、primevideo.com 或 abema.tv 链接")
+    if host == "tver.jp" || host.ends_with(".tver.jp") {
+        let segs: Vec<&str> = url
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        if let Some((kind, id)) = segs.windows(2).find_map(|w| {
+            if matches!(w[0], "series" | "episodes") && !w[1].is_empty() {
+                Some((w[0], w[1].to_string()))
+            } else {
+                None
+            }
+        }) {
+            let canonical_url = format!("https://tver.jp/{}/{}", kind, id);
+            return Ok(("tver", id, canonical_url));
+        }
+        return Err("无法从 TVer 链接中提取 /series/<id> 或 /episodes/<id>");
+    }
+
+    Err("仅支持 netflix.com、amazon.co.jp、primevideo.com、tver.jp 或 abema.tv 链接")
 }
 
 async fn handle_watch(
@@ -1560,7 +1605,7 @@ async fn handle_watch(
 
     match state
         .db
-        .upsert_streaming_watch(
+        .upsert_streaming_watch_ex(
             parsed.platform,
             &parsed.series_id,
             &parsed.source_url,
@@ -1569,6 +1614,8 @@ async fn handle_watch(
             parsed.anilist_id,
             "ja",
             parsed.check_interval_seconds,
+            false,
+            parsed.bundle_zip,
         )
         .await
     {
@@ -1715,9 +1762,15 @@ mod tests {
         assert_eq!(short_abm.platform, "abema");
         assert_eq!(short_abm.source_url, "https://abema.tv/video/title/26-214");
 
-        let short = parse_watch_args("nf 80100172").unwrap();
+        let short = parse_watch_args("nf 80100172 --zip").unwrap();
         assert_eq!(short.platform, "netflix");
         assert_eq!(short.series_id, "80100172");
+        assert!(short.bundle_zip);
+
+        let tver_ep = parse_watch_args("https://tver.jp/episodes/epyiknnk0x").unwrap();
+        assert_eq!(tver_ep.platform, "tver");
+        assert_eq!(tver_ep.series_id, "epyiknnk0x");
+        assert_eq!(tver_ep.source_url, "https://tver.jp/episodes/epyiknnk0x");
     }
 
     #[test]

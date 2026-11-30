@@ -71,6 +71,7 @@ pub struct QuickWatchDraft {
     pub title_ja: Option<String>,
     pub anilist_id: Option<i32>,
     pub check_interval_seconds: Option<i64>,
+    pub bundle_zip: bool,
 }
 
 static QUICK_WATCHES: OnceLock<RwLock<HashMap<String, QuickWatchDraft>>> = OnceLock::new();

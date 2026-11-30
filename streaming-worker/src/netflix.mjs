@@ -200,11 +200,33 @@ export async function syncNetflixWatch({
   const meta = await fetchNetflixMetadata(watch.series_id, cookieStore, proxyUrl);
 
   const alreadySet = new Set(watch.ingested_episodes || []);
-  const pendingEpisodes = meta.episodes.filter((ep) => !alreadySet.has(ep.episodeId));
+  let pendingEpisodes = meta.episodes.filter((ep) => !alreadySet.has(ep.episodeId));
   const titleJa = watch.title_ja || meta.title || watch.series_id;
 
   if (pendingEpisodes.length === 0) {
     return { titleJa, fetched: 0, total: meta.episodes.length };
+  }
+
+  // 防刷屏基线保护：自动发现的多季/长番首次抓取 (>16 集) 时，历史旧集静默入去重表，仅推送最新 1 集
+  if (watch.auto_managed && !watch.bundle_zip && alreadySet.size === 0 && pendingEpisodes.length > 16) {
+    const older = pendingEpisodes.slice(0, -1);
+    for (const oldEp of older) {
+      await onSubtitle({
+        platform: 'netflix',
+        series_id: watch.series_id,
+        episode_id: oldEp.episodeId,
+        track_key: 'ja[cc]',
+        file_name: `${sanitizeFilename(titleJa)}.S${pad2(oldEp.season)}E${pad2(oldEp.episode)}.baseline`,
+        title_ja: titleJa,
+        title_en: watch.title_en || null,
+        anilist_id: watch.anilist_id || null,
+        source_url: watch.source_url,
+        content_base64: '',
+        silent_baseline: true,
+      });
+    }
+    pendingEpisodes = pendingEpisodes.slice(-1);
+    console.log(`[netflix] auto_managed baseline: skipped ${older.length} old eps for ${titleJa}, fetching latest ep`);
   }
 
   const nfProfileDir = path.join(profileDir, 'netflix');
@@ -400,6 +422,12 @@ export async function syncNetflixWatch({
 
       await sleep(randomDelayMs());
     }
+
+    // 滚动保活：回写刷新后的 Netflix Cookie
+    try {
+      const freshCookies = await context.cookies();
+      cookieStore.mergeBrowserCookies('netflix', freshCookies);
+    } catch (_) {}
   } finally {
     await context.close();
     if (dispatcher) await dispatcher.close();

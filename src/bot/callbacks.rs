@@ -272,7 +272,16 @@ pub async fn handle_callback(
                     };
                     let _ = state
                         .db
-                        .update_streaming_watch_meta(id, None, None, None, None, None, Some(next))
+                        .update_streaming_watch_meta(
+                            id,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(next),
+                            None,
+                        )
                         .await;
                     notify_worker_recompute(&state);
                     let toast = match next {
@@ -415,7 +424,7 @@ async fn handle_quick_watch_add(
 
     match state
         .db
-        .upsert_streaming_watch(
+        .upsert_streaming_watch_ex(
             draft.platform,
             &draft.series_id,
             &draft.source_url,
@@ -424,6 +433,8 @@ async fn handle_quick_watch_add(
             draft.anilist_id,
             "ja",
             draft.check_interval_seconds,
+            false,
+            draft.bundle_zip,
         )
         .await
     {

@@ -120,6 +120,77 @@ export class ManualCookieStore {
     return { updateTime, header, count: matched.length };
   }
 
+  /**
+   * 滚动保活：将浏览器会话刷新后的同平台 Cookie 原子合并回写到 cookies.txt（绝不覆盖其他平台）
+   */
+  mergeBrowserCookies(platform, browserCookies) {
+    const domains = PLATFORM_DOMAINS[platform];
+    if (!domains || !Array.isArray(browserCookies) || browserCookies.length === 0) return false;
+    const wantedRoots = new Set(domains.map((d) => registrableDomain(d)));
+    const keyDefs = PLATFORM_KEY_COOKIES[platform] || [];
+    const nowSec = Date.now() / 1000;
+
+    const freshPlatform = [];
+    const freshNames = new Set();
+    for (const c of browserCookies) {
+      if (!c || !c.domain || !c.name) continue;
+      const cleanDom = String(c.domain).toLowerCase().replace(/^\./, '');
+      if (!wantedRoots.has(registrableDomain(cleanDom))) continue;
+      const exp = Number(c.expires);
+      if (Number.isFinite(exp) && exp > 0 && exp < nowSec) continue;
+      freshNames.add(c.name);
+      freshPlatform.push({
+        name: String(c.name),
+        value: String(c.value ?? ''),
+        domain: String(c.domain).toLowerCase(),
+        path: String(c.path || '/'),
+        secure: Boolean(c.secure),
+        httpOnly: Boolean(c.httpOnly),
+        expires: Number.isFinite(exp) && exp > 0 ? Math.floor(exp) : 0,
+      });
+    }
+
+    // 必须包含至少一个关键认证 Cookie，避免把未登录态覆写进去
+    if (keyDefs.length > 0 && !keyDefs.some((k) => freshNames.has(k))) return false;
+
+    const prevFp = this.getSiteFingerprint(domains);
+    const local = this.readLocalCookies();
+    const keptOther = local.cookies.filter((c) => {
+      const cleanDom = c.domain.replace(/^\./, '');
+      return !wantedRoots.has(registrableDomain(cleanDom));
+    });
+
+    const dedup = new Map();
+    for (const c of [...keptOther, ...freshPlatform]) {
+      dedup.set(`${c.domain}|${c.path}|${c.name}`, c);
+    }
+
+    const lines = ['# Netscape HTTP Cookie File', '# Managed by Jimaku Subscriber (auto-refreshed)'];
+    for (const c of dedup.values()) {
+      const prefix = c.httpOnly ? '#HttpOnly_' : '';
+      const includeSub = c.domain.startsWith('.') ? 'TRUE' : 'FALSE';
+      const secure = c.secure ? 'TRUE' : 'FALSE';
+      const exp = Number.isFinite(c.expires) && c.expires > 0 ? Math.floor(c.expires) : 0;
+      lines.push(`${prefix}${c.domain}\t${includeSub}\t${c.path}\t${secure}\t${exp}\t${c.name}\t${c.value}`);
+    }
+
+    const tmpFile = `${this.cookiesFile}.refresh.tmp`;
+    try {
+      fs.writeFileSync(tmpFile, `${lines.join('\n')}\n`, { mode: 0o600 });
+      fs.renameSync(tmpFile, this.cookiesFile);
+      const nextFp = this.getSiteFingerprint(domains);
+      if (nextFp !== prevFp) {
+        console.log(`[cookies] auto-refreshed ${platform} cookies (${prevFp} -> ${nextFp})`);
+      }
+      return true;
+    } catch (_) {
+      try {
+        fs.rmSync(tmpFile, { force: true });
+      } catch (_) {}
+      return false;
+    }
+  }
+
   inspectPlatforms() {
     const local = this.readLocalCookies();
     const platforms = {};
