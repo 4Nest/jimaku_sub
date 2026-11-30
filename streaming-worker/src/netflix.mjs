@@ -60,20 +60,14 @@ function createDispatcher(proxyUrl) {
 /**
  * 阶段 1：纯 HTTP 轻检测 Netflix 元数据（不启动浏览器），返回影片/剧集完整分集列表
  */
-export async function fetchNetflixMetadata(
-  seriesId,
-  cookieCloud,
-  proxyUrl,
-  forceCookieRefresh = false,
-  cookieSource = 'auto'
-) {
+export async function fetchNetflixMetadata(seriesId, cookieStore, proxyUrl) {
   const metaUrl = `https://www.netflix.com/nq/website/memberapi/release/metadata?movieid=${encodeURIComponent(
     seriesId
   )}&imageFormat=webp&withSize=true&materialize=true`;
 
-  const { header, count } = await cookieCloud.getCookieHeader(metaUrl, forceCookieRefresh, cookieSource);
+  const { header, count } = cookieStore.getCookieHeader(metaUrl);
   if (count === 0) {
-    throw new AuthExpiredError(`来源 ${cookieSource} 中未找到 netflix.com 登录 Cookie`);
+    throw new AuthExpiredError('本地 cookies.txt 中未找到有效的 netflix.com 登录 Cookie');
   }
 
   const dispatcher = createDispatcher(proxyUrl);
@@ -193,41 +187,17 @@ function extractTracksFromManifest(result, langFilter) {
 }
 
 /**
- * 阶段 2：按需启动持久化 Chromium，注入 Hook 截取新集 MSL Manifest，下载并转 SRT
+ * 阶段 2：按需启动持久化 Chrome，注入 Hook 截取新集 MSL Manifest，下载并转 SRT
  */
 export async function syncNetflixWatch({
   watch,
-  cookieCloud,
+  cookieStore,
   proxyUrl,
   profileDir,
   keepRuby = true,
   onSubtitle,
 }) {
-  // 自动择优：依次尝试本地 cookies.txt 与 CookieCloud（仅当两个来源都认证失败才报错）
-  let meta = null;
-  let activeSource = 'local';
-  let lastAuthErr = null;
-
-  for (const [src, forceRefresh] of [
-    ['local', false],
-    ['cloud', false],
-    ['cloud', true],
-  ]) {
-    try {
-      meta = await fetchNetflixMetadata(watch.series_id, cookieCloud, proxyUrl, forceRefresh, src);
-      activeSource = src;
-      break;
-    } catch (err) {
-      if (err instanceof AuthExpiredError) {
-        lastAuthErr = err;
-        continue;
-      }
-      throw err;
-    }
-  }
-  if (!meta) {
-    throw lastAuthErr || new AuthExpiredError('Netflix 登录态已失效');
-  }
+  const meta = await fetchNetflixMetadata(watch.series_id, cookieStore, proxyUrl);
 
   const alreadySet = new Set(watch.ingested_episodes || []);
   const pendingEpisodes = meta.episodes.filter((ep) => !alreadySet.has(ep.episodeId));
@@ -239,9 +209,9 @@ export async function syncNetflixWatch({
 
   const nfProfileDir = path.join(profileDir, 'netflix');
   fs.mkdirSync(nfProfileDir, { recursive: true });
-  const { cookies } = await cookieCloud.getSiteCookies(['netflix.com'], false, activeSource);
+  const { cookies } = cookieStore.getSiteCookies(['netflix.com']);
   if (cookies.length === 0) {
-    throw new AuthExpiredError('缺少 netflix.com Cookie');
+    throw new AuthExpiredError('本地 cookies.txt 缺少 netflix.com Cookie');
   }
 
   const chromePath = (process.env.CHROME_EXECUTABLE_PATH || '/usr/bin/google-chrome').trim();

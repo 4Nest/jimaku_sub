@@ -187,21 +187,19 @@ function parseAmazonCatalog(scriptJsons, extraWidgets) {
   return { title: mainTitle, items, hasIncomplete };
 }
 
-async function runAmazonWithSource({
+export async function syncAmazonWatch({
   watch,
-  cookieCloud,
+  cookieStore,
   proxyUrl,
   profileDir,
-  keepRuby,
+  keepRuby = true,
   onSubtitle,
-  cookieSource,
-  forceRefresh,
 }) {
   const amznProfileDir = path.join(profileDir, 'amazon');
   fs.mkdirSync(amznProfileDir, { recursive: true });
-  const { cookies } = await cookieCloud.getSiteCookies(['amazon.co.jp', 'primevideo.com'], forceRefresh, cookieSource);
+  const { cookies } = cookieStore.getSiteCookies(['amazon.co.jp', 'primevideo.com']);
   if (cookies.length === 0) {
-    throw new AuthExpiredError(`来源 ${cookieSource} 缺少 amazon.co.jp / primevideo.com 登录 Cookie`);
+    throw new AuthExpiredError('本地 cookies.txt 缺少 amazon.co.jp / primevideo.com 登录 Cookie');
   }
 
   const chromePath = (process.env.CHROME_EXECUTABLE_PATH || '/usr/bin/google-chrome').trim();
@@ -402,40 +400,4 @@ async function runAmazonWithSource({
     await context.close();
     if (dispatcher) await dispatcher.close();
   }
-}
-
-export async function syncAmazonWatch({
-  watch,
-  cookieCloud,
-  proxyUrl,
-  profileDir,
-  keepRuby = true,
-  onSubtitle,
-}) {
-  let lastAuthErr = null;
-  for (const [cookieSource, forceRefresh] of [
-    ['local', false],
-    ['cloud', false],
-    ['cloud', true],
-  ]) {
-    try {
-      return await runAmazonWithSource({
-        watch,
-        cookieCloud,
-        proxyUrl,
-        profileDir,
-        keepRuby,
-        onSubtitle,
-        cookieSource,
-        forceRefresh,
-      });
-    } catch (err) {
-      if (err instanceof AuthExpiredError) {
-        lastAuthErr = err;
-        continue;
-      }
-      throw err;
-    }
-  }
-  throw lastAuthErr || new AuthExpiredError('Amazon 登录态已失效');
 }

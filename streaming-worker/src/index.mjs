@@ -1,9 +1,10 @@
-// 流媒体日字自动抓取 Worker 入口：定时轮询 + HTTP 立即触发 + CookieCloud 失效自动暂停与恢复
+// 流媒体日字自动抓取 Worker 入口：定时轮询 + HTTP 控制接口 + 本地手动 Cookie 变更自动恢复（支持 Netflix / Amazon / ABEMA）
 import http from 'node:http';
 import fs from 'node:fs';
-import { CookieCloudClient } from './cookiecloud.mjs';
+import { ManualCookieStore, PLATFORM_DOMAINS } from './cookies.mjs';
 import { AuthExpiredError, syncNetflixWatch } from './netflix.mjs';
 import { syncAmazonWatch } from './amazon.mjs';
+import { syncAbemaWatch } from './abema.mjs';
 
 const INGEST_BASE_URL = (process.env.INGEST_BASE_URL || 'http://jimaku-subscriber:8080').replace(/\/+$/, '');
 const INGEST_TOKEN = (process.env.INGEST_TOKEN || '').trim();
@@ -15,6 +16,7 @@ const KEEP_RUBY = (process.env.KEEP_RUBY || 'true').toLowerCase() !== 'false';
 const STREAMING_PROXY = (process.env.STREAMING_PROXY || '').trim();
 const NETFLIX_PROXY = (process.env.NETFLIX_PROXY || STREAMING_PROXY).trim();
 const AMAZON_PROXY = (process.env.AMAZON_PROXY || STREAMING_PROXY).trim();
+const ABEMA_PROXY = (process.env.ABEMA_PROXY || STREAMING_PROXY).trim();
 
 if (!INGEST_TOKEN) {
   console.error('[worker] INGEST_TOKEN is required');
@@ -22,23 +24,13 @@ if (!INGEST_TOKEN) {
 }
 
 const COOKIES_FILE = (process.env.COOKIES_FILE || `${PROFILE_DIR}/cookies.txt`).trim();
+const cookieStore = new ManualCookieStore({ cookiesFile: COOKIES_FILE });
 
-const cookieCloud = new CookieCloudClient({
-  server: process.env.COOKIECLOUD_SERVER,
-  uuid: process.env.COOKIECLOUD_UUID,
-  password: process.env.COOKIECLOUD_PASSWORD,
-  cacheDir: PROFILE_DIR,
-  cookiesFile: COOKIES_FILE,
-});
-
-// 某平台认证失效后记录该平台 Cookie 的内容指纹，仅当该平台自身 Cookie 更新后才自动恢复（避免无关站点刷屏）
+// 某平台认证失效后记录该平台 Cookie 的内容指纹，仅当手动更新该平台 Cookie 后才自动恢复（避免刷屏）
 const pausedPlatformFingerprint = new Map();
-const PLATFORM_DOMAINS = {
-  netflix: ['netflix.com'],
-  amazon: ['amazon.co.jp', 'primevideo.com'],
-};
 let running = false;
 let shuttingDown = false;
+let lastCycleAt = null;
 
 async function apiRequest(method, apiPath, body) {
   const res = await fetch(`${INGEST_BASE_URL}${apiPath}`, {
@@ -62,11 +54,11 @@ async function sendAlert(platform, message) {
   try {
     await apiRequest('POST', '/api/alert', { platform, message });
   } catch (err) {
-    console.error(`[worker] failed to send alert:`, err.message);
+    console.error('[worker] failed to send alert:', err.message);
   }
 }
 
-async function runCheckCycle(reason = 'scheduled') {
+async function runCheckCycle(reason = 'scheduled', targetWatchId = null) {
   if (running || shuttingDown) {
     console.log(`[worker] check already running, skipping (${reason})`);
     return;
@@ -82,17 +74,19 @@ async function runCheckCycle(reason = 'scheduled') {
 
     for (const watch of watches) {
       if (shuttingDown) break;
+      if (targetWatchId !== null && Number(watch.id) !== Number(targetWatchId)) continue;
+
       const platform = String(watch.platform || '').toLowerCase();
       const domains = PLATFORM_DOMAINS[platform] || [];
 
       const pausedFp = pausedPlatformFingerprint.get(platform);
       if (pausedFp !== undefined) {
-        const currentFp = await cookieCloud.getSiteFingerprint(domains);
+        const currentFp = cookieStore.getSiteFingerprint(domains);
         if (currentFp && currentFp !== pausedFp) {
-          console.log(`[worker] ${platform} cookies changed (${pausedFp} -> ${currentFp}), resuming`);
+          console.log(`[worker] ${platform} cookies updated (${pausedFp} -> ${currentFp}), resuming`);
           pausedPlatformFingerprint.delete(platform);
         } else {
-          console.log(`[worker] skipping ${platform} watch #${watch.id} (waiting for ${platform} cookies update)`);
+          console.log(`[worker] skipping ${platform} watch #${watch.id} (waiting for manual cookie update)`);
           continue;
         }
       }
@@ -107,7 +101,7 @@ async function runCheckCycle(reason = 'scheduled') {
         if (platform === 'netflix') {
           result = await syncNetflixWatch({
             watch,
-            cookieCloud,
+            cookieStore,
             proxyUrl: NETFLIX_PROXY,
             profileDir: PROFILE_DIR,
             keepRuby: KEEP_RUBY,
@@ -116,8 +110,17 @@ async function runCheckCycle(reason = 'scheduled') {
         } else if (platform === 'amazon') {
           result = await syncAmazonWatch({
             watch,
-            cookieCloud,
+            cookieStore,
             proxyUrl: AMAZON_PROXY,
+            profileDir: PROFILE_DIR,
+            keepRuby: KEEP_RUBY,
+            onSubtitle,
+          });
+        } else if (platform === 'abema') {
+          result = await syncAbemaWatch({
+            watch,
+            cookieStore,
+            proxyUrl: ABEMA_PROXY,
             profileDir: PROFILE_DIR,
             keepRuby: KEEP_RUBY,
             onSubtitle,
@@ -145,11 +148,11 @@ async function runCheckCycle(reason = 'scheduled') {
         }).catch(() => {});
 
         if (err instanceof AuthExpiredError) {
-          const fp = await cookieCloud.getSiteFingerprint(domains);
+          const fp = cookieStore.getSiteFingerprint(domains);
           pausedPlatformFingerprint.set(platform, fp);
           await sendAlert(
             platform,
-            `${msg}\n已暂停 ${platform} 自动轮询；请在浏览器重新登录并等待 CookieCloud 同步（或更新 cookies.txt），检测到 ${platform} Cookie 变更后将自动恢复。`
+            `${msg}\n已暂停 ${platform} 自动轮询；请在管理后台 WebUI 更新 ${platform} Cookie 后将自动恢复。`
           );
         }
       }
@@ -158,33 +161,100 @@ async function runCheckCycle(reason = 'scheduled') {
     console.error('[worker] check cycle error:', err.message);
   } finally {
     running = false;
+    lastCycleAt = new Date().toISOString();
     try {
       fs.writeFileSync('/tmp/worker_heartbeat', 'ok');
     } catch (_) {}
   }
 }
 
+function readJsonBody(req) {
+  return new Promise((resolve) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      if (raw.length < 64 * 1024) raw += chunk;
+    });
+    req.on('end', () => {
+      if (!raw.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch (_) {
+        resolve({});
+      }
+    });
+    req.on('error', () => resolve({}));
+  });
+}
+
+function checkBearer(req, res) {
+  const auth = String(req.headers.authorization || '');
+  if (auth !== `Bearer ${INGEST_TOKEN}`) {
+    res.writeHead(401, { 'Content-Type': 'text/plain' });
+    res.end('unauthorized');
+    return false;
+  }
+  return true;
+}
+
 function startHttpServer() {
-  const server = http.createServer((req, res) => {
-    if (req.url === '/health') {
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url || '/', 'http://localhost');
+    if (u.pathname === '/health') {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end('ok');
       return;
     }
-    if (req.method === 'POST' && req.url === '/trigger') {
-      const auth = String(req.headers.authorization || '');
-      if (auth !== `Bearer ${INGEST_TOKEN}`) {
-        res.writeHead(401);
-        res.end('unauthorized');
-        return;
+
+    if (req.method === 'GET' && u.pathname === '/status') {
+      if (!checkBearer(req, res)) return;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          running,
+          last_cycle_at: lastCycleAt,
+          paused_platforms: Array.from(pausedPlatformFingerprint.keys()),
+          cookies: cookieStore.inspectPlatforms(),
+        })
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && u.pathname === '/resume') {
+      if (!checkBearer(req, res)) return;
+      const body = await readJsonBody(req);
+      const platform = body && body.platform ? String(body.platform).toLowerCase() : '';
+      if (platform && platform !== 'all') {
+        pausedPlatformFingerprint.delete(platform);
+      } else {
+        pausedPlatformFingerprint.clear();
       }
-      res.writeHead(202, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ accepted: true, busy: running }));
-      if (!running) {
-        void runCheckCycle('trigger');
+      const trigger = body && body.trigger === true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          resumed: platform || 'all',
+          paused_platforms: Array.from(pausedPlatformFingerprint.keys()),
+          triggered: trigger && !running,
+        })
+      );
+      if (trigger && !running) {
+        void runCheckCycle('resume');
       }
       return;
     }
+
+    if (req.method === 'POST' && u.pathname === '/trigger') {
+      if (!checkBearer(req, res)) return;
+      const body = await readJsonBody(req);
+      const watchId = body && body.watch_id ? Number(body.watch_id) : null;
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ accepted: true, busy: running }));
+      if (!running) {
+        void runCheckCycle('trigger', Number.isFinite(watchId) ? watchId : null);
+      }
+      return;
+    }
+
     res.writeHead(404);
     res.end('not found');
   });

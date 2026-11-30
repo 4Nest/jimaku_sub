@@ -162,25 +162,64 @@ impl Scheduler {
             return Ok(());
         }
 
+        let source_settings = self
+            .db
+            .get_effective_source_settings(&self.config)
+            .await
+            .unwrap_or(crate::database::SourceSettings {
+                jimaku_enabled: true,
+                goindex_enabled: self.config.goindex.enabled,
+                goindex_base_url: self.config.goindex.base_url.clone(),
+                goindex_password: self.config.goindex.password.clone(),
+            });
+
         // 3) Jimaku 轮询（独立容错，不阻断 GoIndex 同步）
-        let jimaku_res = self
-            .check_jimaku(channel_baseline, &dynamic_subs, cancel)
-            .await;
-        if let Err(ref e) = jimaku_res {
-            error!("Jimaku check failed: {}", e);
-        }
+        let jimaku_res = if source_settings.jimaku_enabled {
+            let res = self
+                .check_jimaku(channel_baseline, &dynamic_subs, cancel)
+                .await;
+            if let Err(ref e) = res {
+                error!("Jimaku check failed: {}", e);
+            }
+            res
+        } else {
+            debug!("Jimaku check disabled via runtime source settings");
+            Ok(())
+        };
 
         if cancel.is_cancelled() {
             return Ok(());
         }
 
-        // 4) GoIndex 放送字幕站轮询
-        let goindex_res = if let Some(ref goindex) = self.goindex {
-            let res = self.check_goindex(goindex, &dynamic_subs, cancel).await;
-            if let Err(ref e) = res {
-                error!("GoIndex check failed: {}", e);
+        // 4) GoIndex 放送字幕站轮询（支持运行时通过 WebUI 热更改开关/地址/密码）
+        let goindex_res = if source_settings.goindex_enabled {
+            let runtime_goindex = match &self.goindex {
+                Some(existing)
+                    if existing.base_url()
+                        == source_settings.goindex_base_url.trim_end_matches('/')
+                        && source_settings.goindex_password == self.config.goindex.password =>
+                {
+                    Ok(existing.clone())
+                }
+                _ => GoIndexClient::new(
+                    &source_settings.goindex_base_url,
+                    &source_settings.goindex_password,
+                )
+                .map(Arc::new),
+            };
+            match runtime_goindex {
+                Ok(goindex) => {
+                    let res = self.check_goindex(&goindex, &dynamic_subs, cancel).await;
+                    if let Err(ref e) = res {
+                        error!("GoIndex check failed: {}", e);
+                    }
+                    res
+                }
+                Err(e) => {
+                    error!("Failed to initialize runtime GoIndex client: {}", e);
+                    Err(e)
+                }
             }
-            res
         } else {
             Ok(())
         };

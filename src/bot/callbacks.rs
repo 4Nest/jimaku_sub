@@ -1,14 +1,20 @@
-//! Callback query（inline 按钮）处理
+//! Callback query（inline 按钮）处理：单消息原地导航、分页与即时反馈
 
 use teloxide::prelude::*;
-use teloxide::types::{CallbackQuery, InlineKeyboardMarkup, InputFile, ParseMode};
+use teloxide::types::{CallbackQuery, ChatAction, InlineKeyboardMarkup, InputFile, ParseMode};
 use tracing::{error, info, warn};
 
+use crate::bot::commands::{
+    build_home_text, build_status_text, build_subs_list_text, build_watch_detail_card,
+    build_watches_list_text, trigger_streaming_worker,
+};
 use crate::bot::keyboards::{
-    parse_callback, subscription_panel, unsub_confirm_keyboard, CallbackAction,
+    home_menu_keyboard, parse_callback, status_keyboard, subs_list_keyboard, subscription_panel,
+    unsub_confirm_keyboard, watch_delete_confirm_keyboard, watch_detail_keyboard,
+    watches_list_keyboard, CallbackAction,
 };
 use crate::bot::text::{display_entry_title, html_attr_escape, html_escape, subscription_card};
-use crate::bot::AppState;
+use crate::bot::{no_link_preview, take_quick_watch, AppState};
 use crate::database::Subscription;
 use crate::downloader::{DownloadOutcome, FetchedSubtitle};
 use crate::goindex::GOINDEX_ENTRY_ID;
@@ -26,6 +32,7 @@ pub async fn handle_callback(
     if !state.is_allowed(message.chat().id) {
         bot.answer_callback_query(&query.id)
             .text("⛔ 无权限使用此 Bot")
+            .show_alert(true)
             .await?;
         return Ok(());
     }
@@ -34,6 +41,7 @@ pub async fn handle_callback(
         bot.answer_callback_query(&query.id).await?;
         return Ok(());
     };
+
     match parse_callback(data) {
         Some(CallbackAction::DownloadFile(file_id)) => {
             handle_download_file(&bot, &query, &state, file_id).await?;
@@ -42,40 +50,213 @@ pub async fn handle_callback(
             handle_select_entry(&bot, &query, &state, &token, idx).await?;
         }
         Some(CallbackAction::ToggleMute(entry_id)) => {
-            mutate_policy(&bot, &query, &state, entry_id, |sub| sub.muted = !sub.muted).await?;
+            mutate_policy(
+                &bot,
+                &query,
+                &state,
+                entry_id,
+                "已更新静音状态",
+                |sub| sub.muted = !sub.muted,
+            )
+            .await?;
         }
         Some(CallbackAction::CycleAutoDownload(entry_id)) => {
-            mutate_policy(&bot, &query, &state, entry_id, |sub| {
-                sub.auto_download = match sub.auto_download {
-                    None => Some(true),
-                    Some(true) => Some(false),
-                    Some(false) => None,
-                };
-            })
+            mutate_policy(
+                &bot,
+                &query,
+                &state,
+                entry_id,
+                "已切换自动下载策略",
+                |sub| {
+                    sub.auto_download = match sub.auto_download {
+                        None => Some(true),
+                        Some(true) => Some(false),
+                        Some(false) => None,
+                    };
+                },
+            )
             .await?;
         }
         Some(CallbackAction::ToggleSendFile(entry_id)) => {
-            mutate_policy(&bot, &query, &state, entry_id, |sub| {
-                sub.send_file = !sub.send_file;
-            })
+            mutate_policy(
+                &bot,
+                &query,
+                &state,
+                entry_id,
+                "已更新发文件设置",
+                |sub| {
+                    sub.send_file = !sub.send_file;
+                },
+            )
             .await?;
         }
         Some(CallbackAction::UnsubAsk(entry_id)) => {
             bot.answer_callback_query(&query.id).await?;
-            bot.edit_message_reply_markup(message.chat().id, message.id())
+            let _ = bot
+                .edit_message_reply_markup(message.chat().id, message.id())
                 .reply_markup(unsub_confirm_keyboard(entry_id))
-                .await?;
+                .await;
         }
         Some(CallbackAction::UnsubConfirm(entry_id)) => {
-            bot.answer_callback_query(&query.id).await?;
             handle_unsub_confirm(&bot, &query, &state, entry_id).await?;
         }
         Some(CallbackAction::UnsubCancel(entry_id)) => {
-            bot.answer_callback_query(&query.id).await?;
-            // 恢复该订阅的面板
+            bot.answer_callback_query(&query.id).text("已取消").await?;
             if let Ok(Some(sub)) = state.db.get_subscription(entry_id).await {
                 refresh_panel(&bot, &query, &sub).await;
             }
+        }
+        Some(CallbackAction::NavHome) => {
+            bot.answer_callback_query(&query.id).await?;
+            let text = build_home_text(&state).await;
+            edit_html(&bot, &query, &text, home_menu_keyboard(state.webui_url())).await;
+        }
+        Some(CallbackAction::NavStatus) => {
+            bot.answer_callback_query(&query.id)
+                .text("已刷新状态")
+                .await?;
+            match build_status_text(&state).await {
+                Ok(text) => {
+                    edit_html(&bot, &query, &text, status_keyboard(state.webui_url())).await;
+                }
+                Err(e) => {
+                    error!("Failed to build status: {}", e);
+                    edit_plain(&bot, &query, &format!("❌ 状态查询失败: {}", e)).await;
+                }
+            }
+        }
+        Some(CallbackAction::NavCheckNow) => {
+            if state.scheduler.is_checking() {
+                bot.answer_callback_query(&query.id)
+                    .text("⏳ 已有检查任务正在运行")
+                    .show_alert(true)
+                    .await?;
+            } else {
+                bot.answer_callback_query(&query.id)
+                    .text("🔄 已触发全量检查")
+                    .await?;
+                let scheduler = state.scheduler.clone();
+                let cancel = state.cancel.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = scheduler.try_check_now(&cancel).await {
+                        warn!("Callback triggered check failed: {}", e);
+                    }
+                });
+                trigger_streaming_worker(&state, None);
+            }
+        }
+        Some(CallbackAction::NavSubsPage(page)) => {
+            bot.answer_callback_query(&query.id).await?;
+            match state.db.list_subscriptions().await {
+                Ok(subs) => {
+                    let text = build_subs_list_text(&subs, page);
+                    edit_html(&bot, &query, &text, subs_list_keyboard(&subs, page)).await;
+                }
+                Err(e) => {
+                    edit_plain(&bot, &query, &format!("❌ 查询订阅失败: {}", e)).await;
+                }
+            }
+        }
+        Some(CallbackAction::NavSubDetail(entry_id)) => {
+            match state.db.get_subscription(entry_id).await {
+                Ok(Some(sub)) => {
+                    bot.answer_callback_query(&query.id).await?;
+                    refresh_panel(&bot, &query, &sub).await;
+                }
+                Ok(None) => {
+                    bot.answer_callback_query(&query.id)
+                        .text("⚠️ 该订阅已不存在")
+                        .show_alert(true)
+                        .await?;
+                }
+                Err(e) => {
+                    error!("Failed to load subscription {}: {}", entry_id, e);
+                    bot.answer_callback_query(&query.id)
+                        .text("❌ 查询失败")
+                        .show_alert(true)
+                        .await?;
+                }
+            }
+        }
+        Some(CallbackAction::NavWatchesPage(page)) => {
+            bot.answer_callback_query(&query.id).await?;
+            match state.db.list_streaming_watches(false).await {
+                Ok(watches) => {
+                    let text = build_watches_list_text(&watches, page);
+                    edit_html(&bot, &query, &text, watches_list_keyboard(&watches, page)).await;
+                }
+                Err(e) => {
+                    edit_plain(&bot, &query, &format!("❌ 查询追更失败: {}", e)).await;
+                }
+            }
+        }
+        Some(CallbackAction::NavWatchDetail(id)) => {
+            render_watch_detail(&bot, &query, &state, id, None).await?;
+        }
+        Some(CallbackAction::WatchToggle(id)) => {
+            match state.db.get_streaming_watch_by_id(id).await {
+                Ok(Some(w)) => {
+                    let next = !w.enabled;
+                    let _ = state.db.set_streaming_watch_enabled(id, next).await;
+                    let toast = if next {
+                        "▶️ 已恢复追更"
+                    } else {
+                        "⏸ 已暂停追更"
+                    };
+                    render_watch_detail(&bot, &query, &state, id, Some(toast)).await?;
+                }
+                _ => {
+                    bot.answer_callback_query(&query.id)
+                        .text("⚠️ 追更任务不存在")
+                        .show_alert(true)
+                        .await?;
+                }
+            }
+        }
+        Some(CallbackAction::WatchTrigger(id)) => {
+            trigger_streaming_worker(&state, Some(id));
+            bot.answer_callback_query(&query.id)
+                .text("⚡ 已通知 Worker 立即抓取")
+                .await?;
+        }
+        Some(CallbackAction::WatchDeleteAsk(id)) => {
+            bot.answer_callback_query(&query.id).await?;
+            let _ = bot
+                .edit_message_reply_markup(message.chat().id, message.id())
+                .reply_markup(watch_delete_confirm_keyboard(id))
+                .await;
+        }
+        Some(CallbackAction::WatchDeleteConfirm(id)) => {
+            match state.db.remove_streaming_watch(&id.to_string()).await {
+                Ok(Some(_)) => {
+                    bot.answer_callback_query(&query.id)
+                        .text("✅ 已删除追更")
+                        .await?;
+                    if let Ok(watches) = state.db.list_streaming_watches(false).await {
+                        let text = build_watches_list_text(&watches, 0);
+                        edit_html(&bot, &query, &text, watches_list_keyboard(&watches, 0)).await;
+                    }
+                }
+                Ok(None) => {
+                    bot.answer_callback_query(&query.id)
+                        .text("ℹ️ 该追更已不存在")
+                        .await?;
+                }
+                Err(e) => {
+                    bot.answer_callback_query(&query.id)
+                        .text(format!("❌ 删除失败: {}", e))
+                        .show_alert(true)
+                        .await?;
+                }
+            }
+        }
+        Some(CallbackAction::QuickWatchAdd(token)) => {
+            handle_quick_watch_add(&bot, &query, &state, &token).await?;
+        }
+        Some(CallbackAction::QuickWatchCancel(token)) => {
+            let _ = take_quick_watch(&token).await;
+            bot.answer_callback_query(&query.id).text("已忽略").await?;
+            edit_plain(&bot, &query, "已忽略该链接").await;
         }
         None => {
             bot.answer_callback_query(&query.id).await?;
@@ -85,12 +266,121 @@ pub async fn handle_callback(
     Ok(())
 }
 
+async fn render_watch_detail(
+    bot: &Bot,
+    query: &CallbackQuery,
+    state: &AppState,
+    id: i64,
+    toast: Option<&str>,
+) -> ResponseResult<()> {
+    match state.db.get_streaming_watch_by_id(id).await {
+        Ok(Some(watch)) => {
+            let mut ans = bot.answer_callback_query(&query.id);
+            if let Some(t) = toast {
+                ans = ans.text(t);
+            }
+            ans.await?;
+            let ingested = state
+                .db
+                .list_ingested_episodes(&watch.platform, &watch.series_id)
+                .await
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let card = build_watch_detail_card(&watch, ingested);
+            edit_html(bot, query, &card, watch_detail_keyboard(&watch)).await;
+        }
+        Ok(None) => {
+            bot.answer_callback_query(&query.id)
+                .text("⚠️ 该追更任务已不存在")
+                .show_alert(true)
+                .await?;
+        }
+        Err(e) => {
+            error!("Failed to load streaming watch {}: {}", id, e);
+            bot.answer_callback_query(&query.id)
+                .text("❌ 查询失败")
+                .show_alert(true)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_quick_watch_add(
+    bot: &Bot,
+    query: &CallbackQuery,
+    state: &AppState,
+    token: &str,
+) -> ResponseResult<()> {
+    let Some(message) = query.message.as_ref() else {
+        return Ok(());
+    };
+    let Some(draft) = take_quick_watch(token).await else {
+        bot.answer_callback_query(&query.id)
+            .text("⚠️ 该快捷操作已过期，请重新发送链接")
+            .show_alert(true)
+            .await?;
+        edit_plain(
+            bot,
+            query,
+            "⚠️ 该快捷链接已过期，请重新发送链接或使用 /watch",
+        )
+        .await;
+        return Ok(());
+    };
+    if draft.chat_id != message.chat().id.0 {
+        bot.answer_callback_query(&query.id).await?;
+        return Ok(());
+    }
+
+    match state
+        .db
+        .upsert_streaming_watch(
+            draft.platform,
+            &draft.series_id,
+            &draft.source_url,
+            draft.title_ja.as_deref(),
+            None,
+            draft.anilist_id,
+            "ja",
+        )
+        .await
+    {
+        Ok(watch) => {
+            trigger_streaming_worker(state, Some(watch.id));
+            bot.answer_callback_query(&query.id)
+                .text("✅ 已加入追更并触发抓取")
+                .await?;
+            let ingested = state
+                .db
+                .list_ingested_episodes(&watch.platform, &watch.series_id)
+                .await
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let text = format!(
+                "✅ <b>已加入流媒体日字追更并触发抓取</b>\n\n{}",
+                build_watch_detail_card(&watch, ingested)
+            );
+            edit_html(bot, query, &text, watch_detail_keyboard(&watch)).await;
+        }
+        Err(e) => {
+            bot.answer_callback_query(&query.id)
+                .text("❌ 加入追更失败")
+                .show_alert(true)
+                .await?;
+            edit_plain(bot, query, &format!("❌ 加入追更失败: {}", e)).await;
+        }
+    }
+    Ok(())
+}
+
 /// 修改订阅策略并原地刷新面板
 async fn mutate_policy(
     bot: &Bot,
     query: &CallbackQuery,
     state: &AppState,
     entry_id: i64,
+    toast_text: &str,
     mutate: impl FnOnce(&mut Subscription),
 ) -> ResponseResult<()> {
     let sub = match state.db.get_subscription(entry_id).await {
@@ -98,6 +388,7 @@ async fn mutate_policy(
         Ok(None) => {
             bot.answer_callback_query(&query.id)
                 .text("⚠️ 订阅不存在")
+                .show_alert(true)
                 .await?;
             return Ok(());
         }
@@ -105,6 +396,7 @@ async fn mutate_policy(
             error!("Failed to load subscription {}: {}", entry_id, e);
             bot.answer_callback_query(&query.id)
                 .text("❌ 查询失败，请稍后重试")
+                .show_alert(true)
                 .await?;
             return Ok(());
         }
@@ -121,28 +413,21 @@ async fn mutate_policy(
         error!("Failed to save subscription policy {}: {}", entry_id, e);
         bot.answer_callback_query(&query.id)
             .text("❌ 保存失败，请稍后重试")
+            .show_alert(true)
             .await?;
         return Ok(());
     }
 
-    bot.answer_callback_query(&query.id).await?;
+    bot.answer_callback_query(&query.id)
+        .text(toast_text)
+        .await?;
     refresh_panel(bot, query, &sub).await;
     Ok(())
 }
 
 /// 用最新订阅状态原地更新面板消息（忽略「内容未变化」等编辑错误）
 async fn refresh_panel(bot: &Bot, query: &CallbackQuery, sub: &Subscription) {
-    let Some(message) = query.message.as_ref() else {
-        return;
-    };
-    if let Err(e) = bot
-        .edit_message_text(message.chat().id, message.id(), subscription_card(sub))
-        .parse_mode(ParseMode::Html)
-        .reply_markup(subscription_panel(sub))
-        .await
-    {
-        tracing::debug!("Failed to refresh subscription panel: {}", e);
-    }
+    edit_html(bot, query, &subscription_card(sub), subscription_panel(sub)).await;
 }
 
 /// /sub 多结果选择
@@ -171,7 +456,6 @@ async fn handle_select_entry(
         return Ok(());
     }
 
-    // 取消选择
     if idx < 0 {
         let _ = state.db.delete_pending_search(token).await;
         edit_plain(bot, query, "已取消订阅").await;
@@ -208,20 +492,14 @@ async fn handle_select_entry(
 
     let _ = state.db.delete_pending_search(token).await;
 
-    // 显示订阅成功 + 策略面板
     if let Ok(Some(sub)) = state.db.get_subscription(entry.id).await {
-        if let Err(e) = bot
-            .edit_message_text(
-                chat_id,
-                message.id(),
-                format!("✅ 已订阅\n\n{}", subscription_card(&sub)),
-            )
-            .parse_mode(ParseMode::Html)
-            .reply_markup(subscription_panel(&sub))
-            .await
-        {
-            tracing::debug!("Failed to edit selection message: {}", e);
-        }
+        edit_html(
+            bot,
+            query,
+            &format!("✅ 已订阅\n\n{}", subscription_card(&sub)),
+            subscription_panel(&sub),
+        )
+        .await;
     }
 
     Ok(())
@@ -244,20 +522,51 @@ async fn handle_unsub_confirm(
 
     match state.db.remove_subscription(entry_id).await {
         Ok(true) => {
-            edit_plain(bot, query, &format!("✅ 已退订: {}", title)).await;
+            bot.answer_callback_query(&query.id)
+                .text("✅ 已退订")
+                .await?;
+            if let Ok(subs) = state.db.list_subscriptions().await {
+                let text = format!(
+                    "✅ 已退订 <b>{}</b>\n\n{}",
+                    html_escape(&title),
+                    build_subs_list_text(&subs, 0)
+                );
+                edit_html(bot, query, &text, subs_list_keyboard(&subs, 0)).await;
+            } else {
+                edit_plain(bot, query, &format!("✅ 已退订: {}", title)).await;
+            }
         }
         Ok(false) => {
+            bot.answer_callback_query(&query.id)
+                .text("ℹ️ 该订阅已不存在")
+                .await?;
             edit_plain(bot, query, "ℹ️ 该订阅已不存在").await;
         }
         Err(e) => {
             error!("Failed to remove subscription {}: {}", entry_id, e);
             bot.answer_callback_query(&query.id)
                 .text("❌ 退订失败，请稍后重试")
+                .show_alert(true)
                 .await?;
         }
     }
 
     Ok(())
+}
+
+async fn edit_html(bot: &Bot, query: &CallbackQuery, text: &str, markup: InlineKeyboardMarkup) {
+    let Some(message) = query.message.as_ref() else {
+        return;
+    };
+    if let Err(e) = bot
+        .edit_message_text(message.chat().id, message.id(), text)
+        .parse_mode(ParseMode::Html)
+        .link_preview_options(no_link_preview())
+        .reply_markup(markup)
+        .await
+    {
+        tracing::debug!("Failed to edit HTML message: {}", e);
+    }
 }
 
 /// 把面板消息替换为纯文本终态（移除按钮）
@@ -291,6 +600,7 @@ async fn handle_download_file(
         Ok(None) => {
             bot.answer_callback_query(&query.id)
                 .text("⚠️ 字幕记录不存在或已过期")
+                .show_alert(true)
                 .await?;
             return Ok(());
         }
@@ -298,6 +608,7 @@ async fn handle_download_file(
             error!("Failed to query notified file {}: {}", file_id, e);
             bot.answer_callback_query(&query.id)
                 .text("❌ 查询失败，请稍后重试")
+                .show_alert(true)
                 .await?;
             return Ok(());
         }
@@ -306,6 +617,9 @@ async fn handle_download_file(
     bot.answer_callback_query(&query.id)
         .text("⏳ 正在准备文件...")
         .await?;
+    let _ = bot
+        .send_chat_action(chat_id, ChatAction::UploadDocument)
+        .await;
 
     if record
         .file_size
@@ -319,7 +633,6 @@ async fn handle_download_file(
         .downloader
         .local_path(&record.entry_name, &record.file_name);
 
-    // 1) 本地已有完好文件则直接发送
     if let Ok(meta) = tokio::fs::metadata(&local).await {
         if meta.len() > 0 {
             if meta.len() > MAX_DOCUMENT_SIZE {
@@ -335,7 +648,6 @@ async fn handle_download_file(
         }
     }
 
-    // 2) 判断是否需要落盘保存（遵循订阅级 auto_download 或全局 download.enabled）
     let persist_to_disk = state
         .db
         .get_subscription(record.entry_id)

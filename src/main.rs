@@ -7,17 +7,20 @@ mod ingest;
 mod jimaku;
 mod scheduler;
 mod telegram;
+mod web;
 
 use std::{fs, sync::Arc};
 
 use anyhow::{Context, Result};
 use teloxide::prelude::*;
+use teloxide::types::{BotCommandScope, MenuButton, Recipient};
+use teloxide::utils::command::BotCommands;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use crate::bot::callbacks::handle_callback;
-use crate::bot::commands::{answer, Command};
+use crate::bot::commands::{answer, handle_plain_message, Command};
 use crate::bot::text::html_escape;
 use crate::bot::AppState;
 use crate::config::{Config, LoggingConfig};
@@ -85,13 +88,16 @@ async fn main() -> Result<()> {
 
     let cancel = CancellationToken::new();
 
-    let ingest_state = if config.ingest.enabled {
+    let ingest_state = if config.ingest.enabled || config.webui.enabled {
         Some(ingest::IngestState {
             config: config.clone(),
             db: db.clone(),
+            jimaku: jimaku.clone(),
+            scheduler: scheduler.clone(),
             downloader: downloader.clone(),
             notifier: notifier.clone(),
             channel,
+            cancel: cancel.clone(),
         })
     } else {
         None
@@ -111,13 +117,37 @@ async fn main() -> Result<()> {
     // 后台按需回填无标题订阅，不阻塞启动
     bot::spawn_backfill_titles(state.clone());
 
+    // 启动时向 Telegram 官方接口注册私聊命令菜单（setMyCommands + MenuButton::Commands）
+    let dispatcher_bot = Bot::new(&state.config.telegram.bot_token);
+    if let Err(e) = dispatcher_bot
+        .set_my_commands(Command::bot_commands())
+        .scope(BotCommandScope::Chat {
+            chat_id: Recipient::Id(state.allowed_chat_id),
+        })
+        .await
+    {
+        warn!("Failed to register chat-scoped Telegram commands: {}", e);
+    }
+    if let Err(e) = dispatcher_bot
+        .set_my_commands(Command::bot_commands())
+        .await
+    {
+        warn!("Failed to register default Telegram commands: {}", e);
+    }
+    let _ = dispatcher_bot
+        .set_chat_menu_button()
+        .chat_id(state.allowed_chat_id)
+        .menu_button(MenuButton::Commands)
+        .await;
+
     // 发送启动通知
     let _ = notifier
         .send_message(format!(
             "🚀 <b>Jimaku 字幕订阅服务已启动</b>\n\n\
-            ⏰ 检查间隔: {} 秒\n\
+            ⏰ 检查间隔: <code>{}</code> 秒\n\
             ⬇️ 自动下载: {}\n\
-            📁 下载路径: <code>{}</code>",
+            📁 下载路径: <code>{}</code>\n\
+            💡 发送 /menu 打开私聊中控台，或直接粘贴 Netflix / Amazon / ABEMA 链接加入追更",
             state.config.scheduler.interval_seconds,
             if state.config.download.enabled {
                 "开启"
@@ -128,14 +158,13 @@ async fn main() -> Result<()> {
         ))
         .await;
 
-    // dispatcher 使用独立的无限流 Bot，避免通知队列阻塞轮询
-    let dispatcher_bot = Bot::new(&state.config.telegram.bot_token);
     let handler = dptree::entry()
         .branch(
             Update::filter_message()
                 .filter_command::<Command>()
                 .endpoint(answer),
         )
+        .branch(Update::filter_message().endpoint(handle_plain_message))
         .branch(Update::filter_callback_query().endpoint(handle_callback));
 
     info!("Starting Telegram bot dispatcher...");

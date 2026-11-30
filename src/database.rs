@@ -29,7 +29,7 @@ pub struct PendingNotification {
     pub downloaded: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Subscription {
     pub entry_id: i64,
     pub title: Option<String>,
@@ -961,6 +961,238 @@ impl Database {
         .await?;
         Ok(res.rows_affected() > 0)
     }
+
+    pub async fn get_streaming_watch_by_id(&self, id: i64) -> Result<Option<StreamingWatch>> {
+        let row: Option<StreamingWatchRow> = sqlx::query_as(
+            "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
+                    lang_filter, enabled, created_at, last_checked_at, last_error
+             FROM streaming_watches WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(row_to_streaming_watch))
+    }
+
+    pub async fn set_streaming_watch_enabled(&self, id: i64, enabled: bool) -> Result<bool> {
+        let res = sqlx::query("UPDATE streaming_watches SET enabled = ? WHERE id = ?")
+            .bind(i64::from(enabled))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_streaming_watch_meta(
+        &self,
+        id: i64,
+        title_ja: Option<&str>,
+        title_en: Option<&str>,
+        anilist_id: Option<i32>,
+        lang_filter: Option<&str>,
+        enabled: Option<bool>,
+    ) -> Result<Option<StreamingWatch>> {
+        let existing = self.get_streaming_watch_by_id(id).await?;
+        let Some(cur) = existing else {
+            return Ok(None);
+        };
+        let next_title_ja = title_ja
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let next_title_en = title_en
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let next_lang = lang_filter
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(cur.lang_filter);
+        let next_enabled = enabled.unwrap_or(cur.enabled);
+
+        sqlx::query(
+            "UPDATE streaming_watches
+             SET title_ja = ?, title_en = ?, anilist_id = ?, lang_filter = ?, enabled = ?
+             WHERE id = ?",
+        )
+        .bind(next_title_ja.or(cur.title_ja))
+        .bind(next_title_en.or(cur.title_en))
+        .bind(anilist_id.or(cur.anilist_id))
+        .bind(next_lang)
+        .bind(i64::from(next_enabled))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+
+        self.get_streaming_watch_by_id(id).await
+    }
+
+    pub async fn update_subscription_keywords(
+        &self,
+        entry_id: i64,
+        keywords: &[String],
+    ) -> Result<bool> {
+        let serialized = serde_json::to_string(keywords)?;
+        let res = sqlx::query("UPDATE subscriptions SET keywords = ? WHERE entry_id = ?")
+            .bind(serialized)
+            .bind(entry_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// 读取运行时字幕订阅源配置（SQLite `state.source_settings` 优先，缺省回退启动 Config）
+    pub async fn get_effective_source_settings(
+        &self,
+        cfg: &crate::config::Config,
+    ) -> Result<SourceSettings> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM state WHERE key = 'source_settings'")
+                .fetch_optional(&self.pool)
+                .await?;
+        let mut settings = SourceSettings {
+            jimaku_enabled: true,
+            goindex_enabled: cfg.goindex.enabled,
+            goindex_base_url: cfg.goindex.base_url.clone(),
+            goindex_password: cfg.goindex.password.clone(),
+        };
+        if let Some((raw,)) = row {
+            if let Ok(saved) = serde_json::from_str::<SourceSettings>(&raw) {
+                settings = saved;
+            }
+        }
+        Ok(settings)
+    }
+
+    pub async fn save_source_settings(&self, settings: &SourceSettings) -> Result<()> {
+        let raw = serde_json::to_string(settings)?;
+        sqlx::query(
+            "INSERT INTO state (key, value) VALUES ('source_settings', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(raw)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 查询最近频道推送记录（支持按来源与文件名关键词筛选，供 WebUI 展示）
+    pub async fn list_recent_channel_files(
+        &self,
+        source_filter: Option<&str>,
+        query: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ChannelFileRecord>> {
+        let limit = limit.clamp(1, 200);
+        let q = query
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        type ChannelFileRecordRow = (
+            i64,
+            i64,
+            String,
+            String,
+            String,
+            Option<i64>,
+            i64,
+            Option<String>,
+        );
+        let rows: Vec<ChannelFileRecordRow> = sqlx::query_as(
+            "SELECT id, entry_id, entry_name, file_name, file_url, file_size, pushed,
+                        COALESCE(pushed_at, created_at)
+                 FROM channel_files
+                 ORDER BY id DESC
+                 LIMIT 500",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::new();
+        for (id, entry_id, entry_name, file_name, file_url, file_size, pushed, ts) in rows {
+            let source = match entry_id {
+                -1 => "goindex",
+                -2 => "netflix",
+                -3 => "amazon",
+                -4 => "abema",
+                _ => "jimaku",
+            };
+            if let Some(sf) = source_filter.filter(|s| !s.is_empty() && *s != "all") {
+                if source != sf {
+                    continue;
+                }
+            }
+            if let Some(ref kw) = q {
+                if !file_name.to_lowercase().contains(kw) && !entry_name.to_lowercase().contains(kw)
+                {
+                    continue;
+                }
+            }
+            out.push(ChannelFileRecord {
+                id,
+                entry_id,
+                source: source.to_string(),
+                entry_name,
+                file_name,
+                file_url,
+                file_size,
+                pushed,
+                pushed_at: ts.unwrap_or_default(),
+            });
+            if out.len() as i64 >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn get_source_stats(&self) -> Result<SourceStats> {
+        let rows: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT entry_id, COUNT(*) FROM channel_files WHERE pushed = 1 GROUP BY entry_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut stats = SourceStats::default();
+        for (entry_id, cnt) in rows {
+            match entry_id {
+                -1 => stats.goindex += cnt,
+                -2 => stats.netflix += cnt,
+                -3 => stats.amazon += cnt,
+                -4 => stats.abema += cnt,
+                _ => stats.jimaku += cnt,
+            }
+        }
+        Ok(stats)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SourceSettings {
+    pub jimaku_enabled: bool,
+    pub goindex_enabled: bool,
+    pub goindex_base_url: String,
+    pub goindex_password: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChannelFileRecord {
+    pub id: i64,
+    pub entry_id: i64,
+    pub source: String,
+    pub entry_name: String,
+    pub file_name: String,
+    pub file_url: String,
+    pub file_size: Option<i64>,
+    pub pushed: i64,
+    pub pushed_at: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SourceStats {
+    pub jimaku: i64,
+    pub goindex: i64,
+    pub netflix: i64,
+    pub amazon: i64,
+    pub abema: i64,
 }
 
 type StreamingWatchRow = (

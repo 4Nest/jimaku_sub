@@ -48,10 +48,15 @@ pub fn new_subtitle_card(sub: &NewSubtitle<'_>) -> String {
                 html_attr_escape(title_url)
             )
         }
+        SubtitleSource::Abema { title_url } => {
+            format!("<a href=\"{}\">ABEMA</a>", html_attr_escape(title_url))
+        }
     };
 
     let link_line = match sub.source {
-        SubtitleSource::Netflix { .. } | SubtitleSource::Amazon { .. } => {
+        SubtitleSource::Netflix { .. }
+        | SubtitleSource::Amazon { .. }
+        | SubtitleSource::Abema { .. } => {
             format!("🔗 {}", site_link)
         }
         _ => format!(
@@ -257,6 +262,7 @@ fn channel_body(sub: &ChannelSubtitle<'_>) -> String {
         SubtitleSource::GoIndex { site_url } => md_link("Nanako", site_url),
         SubtitleSource::Netflix { title_url } => md_link("Netflix", title_url),
         SubtitleSource::Amazon { title_url } => md_link("Amazon", title_url),
+        SubtitleSource::Abema { title_url } => md_link("ABEMA", title_url),
     };
     text.push_str(&format!(" │ 🔗 {}", source_link));
 
@@ -303,7 +309,8 @@ pub fn channel_link_card(sub: &ChannelSubtitle<'_>) -> String {
         SubtitleSource::Jimaku { .. } => "文件超过发送上限，请从 jimaku 下载",
         SubtitleSource::GoIndex { .. }
         | SubtitleSource::Netflix { .. }
-        | SubtitleSource::Amazon { .. } => "文件超过发送上限，请从源站下载",
+        | SubtitleSource::Amazon { .. }
+        | SubtitleSource::Abema { .. } => "文件超过发送上限，请从源站下载",
     };
     format!(
         "{}\n⚠️ {}：{}",

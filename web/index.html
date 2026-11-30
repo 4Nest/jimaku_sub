@@ -1,0 +1,1366 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Jimaku 字幕中控台</title>
+  <style>
+    :root {
+      --bg: #0e1116;
+      --surface: #141921;
+      --surface-2: #1a212c;
+      --surface-hover: #202937;
+      --border: #253040;
+      --border-strong: #344358;
+      --text: #e8edf4;
+      --text-2: #9aa7b8;
+      --text-3: #6c7b90;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --accent-soft: rgba(59, 130, 246, 0.14);
+      --ok: #22c55e;
+      --ok-soft: rgba(34, 197, 94, 0.14);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.14);
+      --danger: #ef4444;
+      --danger-soft: rgba(239, 68, 68, 0.14);
+      --nf: #e50914;
+      --amzn: #00a8e1;
+      --abema: #2ec27e;
+      --radius: 8px;
+      --radius-sm: 6px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: var(--font-sans); font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+    ::selection { background: rgba(59, 130, 246, 0.32); color: #fff; }
+    input, textarea, select { caret-color: var(--accent); }
+    *:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #2a3648; border-radius: 99px; }
+    ::-webkit-scrollbar-thumb:hover { background: #3b4b63; }
+
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .num { font-variant-numeric: tabular-nums; }
+    .muted { color: var(--text-2); }
+    .dim { color: var(--text-3); }
+    .hidden { display: none !important; }
+
+    /* Login */
+    .login-wrap {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+    .login-box {
+      width: 100%;
+      max-width: 380px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 28px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .brand-mark {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(59, 130, 246, 0.35);
+      display: grid;
+      place-items: center;
+      color: var(--accent);
+    }
+    .brand-title { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+    .brand-sub { font-size: 12px; color: var(--text-2); }
+
+    /* App Shell */
+    .shell {
+      display: grid;
+      grid-template-columns: 224px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+    .sidebar {
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      padding: 18px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+    .nav { display: flex; flex-direction: column; gap: 3px; flex: 1; }
+    .nav-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-2);
+      font: inherit;
+      font-weight: 500;
+      padding: 9px 11px;
+      border-radius: var(--radius-sm);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+      text-align: left;
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+    .nav-btn:hover { background: var(--surface-2); color: var(--text); }
+    .nav-btn.active {
+      background: var(--accent-soft);
+      color: #dbeafe;
+      border-color: rgba(59, 130, 246, 0.32);
+    }
+    .nav-btn svg { width: 16px; height: 16px; flex-shrink: 0; stroke-width: 1.75; }
+    .nav-badge {
+      margin-left: auto;
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 99px;
+      background: var(--surface-2);
+      color: var(--text-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .nav-btn.active .nav-badge { background: rgba(59, 130, 246, 0.25); color: #bfdbfe; }
+
+    .sidebar-foot {
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .main {
+      padding: 24px 28px 48px;
+      max-width: 1280px;
+      width: 100%;
+    }
+    .page-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .page-head h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+    .page-head p { margin: 2px 0 0; font-size: 13px; color: var(--text-2); }
+    .head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    /* Controls */
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-2);
+      color: var(--text);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 7px 12px;
+      border-radius: var(--radius-sm);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+    }
+    .btn:hover:not(:disabled) { background: var(--surface-hover); border-color: #465872; }
+    .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+    .btn svg { width: 14px; height: 14px; stroke-width: 1.8; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn-danger { color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.08); }
+    .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.18); border-color: rgba(239, 68, 68, 0.6); }
+    .btn-sm { padding: 4px 9px; font-size: 12px; }
+    .btn-ghost { background: transparent; border-color: transparent; color: var(--text-2); }
+    .btn-ghost:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+
+    .input, .select, .textarea {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 8px 11px;
+      font: inherit;
+      font-size: 13px;
+      transition: border-color 120ms ease;
+    }
+    .input:hover, .select:hover, .textarea:hover { border-color: var(--border-strong); }
+    .input:focus, .select:focus, .textarea:focus { border-color: var(--accent); outline: none; }
+    .textarea { font-family: var(--font-mono); font-size: 12px; resize: vertical; min-height: 150px; }
+
+    .label { display: block; font-size: 12px; font-weight: 500; color: var(--text-2); margin-bottom: 5px; }
+    .field { display: flex; flex-direction: column; }
+
+    /* Sections & Tables */
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      margin-bottom: 18px;
+      overflow: hidden;
+    }
+    .panel-head {
+      padding: 13px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .panel-title { font-size: 14px; font-weight: 600; margin: 0; }
+    .panel-body { padding: 16px; }
+
+    .stats-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+      margin-bottom: 18px;
+      overflow: hidden;
+    }
+    .stat-cell {
+      padding: 14px 16px;
+      border-right: 1px solid var(--border);
+    }
+    .stat-cell:last-child { border-right: none; }
+    .stat-k { font-size: 12px; color: var(--text-2); margin-bottom: 4px; }
+    .stat-v { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+    .stat-sub { font-size: 12px; color: var(--text-3); margin-top: 2px; }
+
+    .table-wrap { width: 100%; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th {
+      text-align: left;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-2);
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.015);
+      white-space: nowrap;
+    }
+    td {
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    tr:last-child td { border-bottom: none; }
+    tbody tr:hover td { background: rgba(255, 255, 255, 0.02); }
+
+    /* Pills & Status */
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 99px;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .tag-ok { background: var(--ok-soft); color: #86efac; border-color: rgba(34, 197, 94, 0.28); }
+    .tag-warn { background: var(--warn-soft); color: #fcd34d; border-color: rgba(245, 158, 11, 0.3); }
+    .tag-danger { background: var(--danger-soft); color: #fca5a5; border-color: rgba(239, 68, 68, 0.3); }
+    .tag-neutral { background: var(--surface-2); color: var(--text-2); border-color: var(--border); }
+    .tag-nf { background: rgba(229, 9, 20, 0.15); color: #fda4af; border-color: rgba(229, 9, 20, 0.35); }
+    .tag-amzn { background: rgba(0, 168, 225, 0.15); color: #7dd3fc; border-color: rgba(0, 168, 225, 0.35); }
+    .tag-abema { background: rgba(46, 194, 126, 0.16); color: #6ee7b7; border-color: rgba(46, 194, 126, 0.35); }
+    .tag-jimaku { background: rgba(99, 102, 241, 0.16); color: #c7d2fe; border-color: rgba(99, 102, 241, 0.35); }
+    .tag-goindex { background: rgba(234, 179, 8, 0.14); color: #fde047; border-color: rgba(234, 179, 8, 0.32); }
+
+    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .dot-ok { background: var(--ok); }
+    .dot-warn { background: var(--warn); }
+    .dot-danger { background: var(--danger); }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: 12px;
+      align-items: end;
+    }
+    .col-3 { grid-column: span 3; }
+    .col-4 { grid-column: span 4; }
+    .col-5 { grid-column: span 5; }
+    .col-6 { grid-column: span 6; }
+    .col-8 { grid-column: span 8; }
+    .col-12 { grid-column: span 12; }
+
+    .filter-bar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .chip {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text-2);
+      font: inherit;
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 99px;
+      cursor: pointer;
+    }
+    .chip:hover { color: var(--text); border-color: var(--border-strong); }
+    .chip.active { background: var(--accent-soft); color: #dbeafe; border-color: rgba(59, 130, 246, 0.45); }
+
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .switch-row:last-child { border-bottom: none; padding-bottom: 0; }
+    .switch-row:first-child { padding-top: 0; }
+    .switch {
+      position: relative;
+      display: inline-flex;
+      width: 40px;
+      height: 22px;
+      flex-shrink: 0;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      inset: 0;
+      border-radius: 99px;
+      background: #2b3647;
+      border: 1px solid var(--border-strong);
+      cursor: pointer;
+      transition: background 140ms ease;
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      width: 16px;
+      height: 16px;
+      left: 2px;
+      top: 2px;
+      border-radius: 50%;
+      background: #e2e8f0;
+      transition: transform 140ms ease;
+    }
+    .switch input:checked + .slider { background: var(--accent); border-color: var(--accent); }
+    .switch input:checked + .slider::before { transform: translateX(18px); }
+
+    .source-bars { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+    .source-metric {
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+    }
+    .source-metric .k { font-size: 11px; color: var(--text-2); }
+    .source-metric .v { font-size: 18px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+    .dropzone {
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius-sm);
+      padding: 12px 14px;
+      background: rgba(255, 255, 255, 0.015);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .dropzone.dragover { border-color: var(--accent); background: var(--accent-soft); }
+
+    .actions-cell { display: flex; gap: 6px; flex-wrap: nowrap; align-items: center; }
+    .empty { padding: 32px 16px; text-align: center; color: var(--text-3); font-size: 13px; }
+    .err-line { color: #fca5a5; font-size: 12px; margin-top: 4px; max-width: 340px; word-break: break-word; }
+
+    .toast-host {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 90;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: 380px;
+    }
+    .toast {
+      background: #1b2432;
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+      animation: toast-in 160ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .toast.ok { border-color: rgba(34, 197, 94, 0.45); }
+    .toast.err { border-color: rgba(239, 68, 68, 0.55); color: #fecaca; }
+    @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+
+    .search-results {
+      margin-top: 12px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+    }
+    .search-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .search-row:last-child { border-bottom: none; }
+
+    @media (max-width: 900px) {
+      .shell { grid-template-columns: 1fr; }
+      .sidebar {
+        position: static;
+        height: auto;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+        padding: 12px;
+      }
+      .nav { flex-direction: row; overflow-x: auto; padding-bottom: 2px; }
+      .nav-btn { white-space: nowrap; }
+      .sidebar-foot { flex-direction: row; justify-content: space-between; align-items: center; }
+      .main { padding: 16px; }
+      .stats-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .stat-cell { border-bottom: 1px solid var(--border); }
+      .source-bars { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .col-3, .col-4, .col-5, .col-6, .col-8 { grid-column: span 12; }
+    }
+  </style>
+</head>
+<body>
+  <div id="login-view" class="login-wrap hidden">
+    <form id="login-form" class="login-box">
+      <div class="brand-row">
+        <div class="brand-mark">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 15h4M15 15h2M7 11h2M13 11h4"/></svg>
+        </div>
+        <div>
+          <div class="brand-title">Jimaku 字幕中控台</div>
+          <div class="brand-sub">订阅 · 流媒体追更 · 字幕源 · 手动 Cookie</div>
+        </div>
+      </div>
+      <div class="field" style="margin-bottom: 14px;">
+        <label class="label" for="login-pwd">管理密码</label>
+        <input id="login-pwd" class="input" type="password" placeholder="输入 WEBUI_PASSWORD 或 INGEST_TOKEN" autocomplete="current-password" required />
+      </div>
+      <div id="login-err" class="err-line hidden" style="margin-bottom: 12px;"></div>
+      <button type="submit" class="btn btn-primary" style="width: 100%; justify-content: center;">登录中控台</button>
+    </form>
+  </div>
+
+  <div id="app-view" class="shell hidden">
+    <aside class="sidebar">
+      <div class="brand-row" style="margin: 0 4px;">
+        <div class="brand-mark">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 15h4M15 15h2M7 11h2M13 11h4"/></svg>
+        </div>
+        <div>
+          <div class="brand-title">Jimaku 控制台</div>
+          <div class="brand-sub">Subtitle Ops</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="nav-tabs">
+        <button class="nav-btn active" data-tab="overview">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+          <span>总览</span>
+        </button>
+        <button class="nav-btn" data-tab="watches">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          <span>流媒体追更</span>
+          <span class="nav-badge" id="badge-watches">0</span>
+        </button>
+        <button class="nav-btn" data-tab="subscriptions">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          <span>Jimaku 订阅</span>
+          <span class="nav-badge" id="badge-subs">0</span>
+        </button>
+        <button class="nav-btn" data-tab="sources">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
+          <span>字幕订阅源</span>
+        </button>
+        <button class="nav-btn" data-tab="cookies">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>Cookie 维护</span>
+        </button>
+        <button class="nav-btn" data-tab="history">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
+          <span>推送记录</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div id="worker-pill" style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-2);padding:0 6px;">
+          <span class="dot dot-warn"></span><span>Worker 检测中</span>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="logout-btn" style="justify-content:flex-start;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          <span>退出登录</span>
+        </button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- 总览 -->
+      <section id="tab-overview" class="tab-view">
+        <div class="page-head">
+          <div>
+            <h1>服务总览</h1>
+            <p>实时掌握各字幕来源推送进度、调度器与流媒体抓取 Worker 状态</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn" id="btn-refresh-overview">刷新</button>
+            <button class="btn btn-primary" id="btn-checknow">立即全量检查</button>
+          </div>
+        </div>
+
+        <div class="stats-strip" id="overview-stats"></div>
+
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">各字幕来源累计频道推送</h2></div>
+          <div class="panel-body">
+            <div class="source-bars" id="source-bars"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">平台 Cookie 与 Worker 运行态</h2></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>平台</th><th>本地 Cookie 数量</th><th>关键认证项</th><th>Worker 状态</th><th>操作</th></tr>
+              </thead>
+              <tbody id="overview-platforms"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 流媒体追更 -->
+      <section id="tab-watches" class="tab-view hidden">
+        <div class="page-head">
+          <div>
+            <h1>流媒体追更（Netflix / Amazon Prime / ABEMA）</h1>
+            <p>粘贴剧集链接自动入库，按设定周期检测新集、保留日文 Ruby 注音转 SRT 直推频道</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn" id="btn-refresh-watches">刷新列表</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">添加追更任务</h2></div>
+          <div class="panel-body">
+            <form id="watch-add-form" class="form-grid">
+              <div class="field col-5">
+                <label class="label">剧集链接或简写</label>
+                <input class="input mono" id="w-input" placeholder="https://www.netflix.com/title/83137344 或 amazon / abema.tv/video/title/..." required />
+              </div>
+              <div class="field col-3">
+                <label class="label">自定义日文番名（选填）</label>
+                <input class="input" id="w-title" placeholder="留空则首次抓取自动识别" />
+              </div>
+              <div class="field col-2" style="grid-column: span 2;">
+                <label class="label">AniList ID（选填）</label>
+                <input class="input mono" id="w-anilist" type="number" placeholder="如 154587" />
+              </div>
+              <div class="field col-2" style="grid-column: span 2;">
+                <button class="btn btn-primary" type="submit" style="width:100%;justify-content:center;">添加并抓取</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">追更任务列表</h2>
+            <div class="filter-bar" id="watch-filters">
+              <button class="chip active" data-plat="all">全部</button>
+              <button class="chip" data-plat="netflix">Netflix</button>
+              <button class="chip" data-plat="amazon">Amazon</button>
+              <button class="chip" data-plat="abema">ABEMA</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>#</th><th>平台</th><th>番名 / ID</th><th>已抓集数</th><th>状态</th><th>上次检查</th><th>操作</th></tr>
+              </thead>
+              <tbody id="watches-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Jimaku 动态订阅 -->
+      <section id="tab-subscriptions" class="tab-view hidden">
+        <div class="page-head">
+          <div>
+            <h1>Jimaku 动态订阅</h1>
+            <p>搜索 jimaku.cc 番剧并维护私聊推送策略、关键词过滤规则与自动下载开关</p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">搜索并添加 Jimaku 订阅</h2></div>
+          <div class="panel-body">
+            <form id="jimaku-search-form" class="form-grid">
+              <div class="field col-6">
+                <label class="label">作品名或 Entry ID</label>
+                <input class="input" id="j-query" placeholder="输入日文/英文番名或数字 Entry ID" required />
+              </div>
+              <div class="field col-4">
+                <label class="label">文件名过滤关键词（选填，| 分隔）</label>
+                <input class="input mono" id="j-keywords" placeholder="如 NF|Netflix|ATX" />
+              </div>
+              <div class="field col-2" style="grid-column: span 2;">
+                <button class="btn btn-primary" type="submit" style="width:100%;justify-content:center;">搜索</button>
+              </div>
+            </form>
+            <div id="jimaku-search-results" class="search-results hidden"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">已订阅作品</h2>
+            <button class="btn btn-sm" id="btn-refresh-subs">刷新</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>作品名 / Entry ID</th><th>过滤规则</th><th>通知</th><th>自动下载</th><th>发文件</th><th>操作</th></tr>
+              </thead>
+              <tbody id="subs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 字幕订阅源维护 -->
+      <section id="tab-sources" class="tab-view hidden">
+        <div class="page-head">
+          <div>
+            <h1>字幕订阅源维护</h1>
+            <p>动态开关 Jimaku 与 GoIndex 放送字幕同步源并支持热修改地址与密码（持久化至 SQLite，无需重启容器）</p>
+          </div>
+        </div>
+
+        <form id="sources-form" class="panel">
+          <div class="panel-head"><h2 class="panel-title">外部字幕同步源配置</h2></div>
+          <div class="panel-body">
+            <div class="switch-row">
+              <div>
+                <div style="font-weight:600;">Jimaku.cc 轮询源</div>
+                <div class="muted" style="font-size:12px;">开启后按调度间隔同步 jimaku.cc 全站新字幕至频道并匹配动态订阅</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="src-jimaku-enabled" /><span class="slider"></span></label>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div style="font-weight:600;">GoIndex 放送字幕源（Nanako 等）</div>
+                <div class="muted" style="font-size:12px;">同步日本地上波 / AT-X 放送字幕目录，文件名自动按原片去重</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="src-goindex-enabled" /><span class="slider"></span></label>
+            </div>
+
+            <div class="form-grid" style="margin-top: 16px;">
+              <div class="field col-6">
+                <label class="label">GoIndex 站点地址</label>
+                <input class="input mono" id="src-goindex-url" placeholder="https://subtitle.nanakofansub.workers.dev" />
+              </div>
+              <div class="field col-4">
+                <label class="label">GoIndex 访问密码（留空保持不变）</label>
+                <input class="input" id="src-goindex-pwd" type="password" placeholder="如站点无需密码可留空" />
+              </div>
+              <div class="field col-2" style="grid-column: span 2;">
+                <button class="btn" type="button" id="btn-test-goindex" style="width:100%;justify-content:center;">测试连通</button>
+              </div>
+            </div>
+
+            <div id="goindex-test-out" class="muted" style="font-size:12px;margin-top:10px;"></div>
+
+            <div style="margin-top:16px;display:flex;gap:10px;">
+              <button class="btn btn-primary" type="submit">保存订阅源配置</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- 手动 Cookie 维护 -->
+      <section id="tab-cookies" class="tab-view hidden">
+        <div class="page-head">
+          <div>
+            <h1>手动 Cookie 维护</h1>
+            <p>已停用 CookieCloud；直接在此上传或粘贴 Netscape cookies.txt / 浏览器 Cookie 请求头，保存时自动过滤无关域名并解除 Worker 暂停</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn" id="btn-refresh-cookies">刷新状态</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">当前本地 Cookie 概览（仅展示统计，绝不回显明文值）</h2>
+            <span class="muted mono" style="font-size:12px;" id="ck-updated-at"></span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>平台</th><th>有效条目</th><th>覆盖域名</th><th>检出关键认证 Cookie</th><th>操作</th></tr>
+              </thead>
+              <tbody id="cookies-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <form id="cookie-save-form" class="panel">
+          <div class="panel-head"><h2 class="panel-title">更新 Cookie</h2></div>
+          <div class="panel-body">
+            <div class="form-grid" style="margin-bottom:12px;">
+              <div class="field col-4">
+                <label class="label">写入模式</label>
+                <select class="select" id="ck-mode">
+                  <option value="merge_platform">仅更新单个平台（保留其他平台 Cookie）</option>
+                  <option value="replace_all">全量覆盖 cookies.txt（多平台导出文件）</option>
+                </select>
+              </div>
+              <div class="field col-4" id="ck-plat-wrap">
+                <label class="label">目标平台</label>
+                <select class="select" id="ck-platform">
+                  <option value="netflix">Netflix (netflix.com)</option>
+                  <option value="amazon">Amazon Prime (amazon.co.jp / primevideo.com)</option>
+                  <option value="abema">ABEMA (abema.tv，免费番可不填)</option>
+                </select>
+              </div>
+              <div class="field col-4" style="justify-content:center;">
+                <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;padding-bottom:8px;">
+                  <input type="checkbox" id="ck-trigger" checked />
+                  <span>保存后自动解除暂停并立即抓取</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="dropzone" id="ck-dropzone">
+              <span class="muted" style="font-size:12px;">可拖拽浏览器导出的 Netscape <code class="mono">cookies.txt</code> 到此处，或点击选择文件</span>
+              <input type="file" id="ck-file-input" accept=".txt,text/plain" class="hidden" />
+              <button type="button" class="btn btn-sm" id="ck-pick-file">选择 cookies.txt</button>
+            </div>
+
+            <div class="field" style="margin-bottom:14px;">
+              <label class="label">Cookie 内容（支持 Netscape 制表符格式，或单平台直接粘贴浏览器 DevTools 的 Cookie 请求头）</label>
+              <textarea class="textarea" id="ck-content" placeholder="# Netscape HTTP Cookie File&#10;.netflix.com	TRUE	/	TRUE	1800000000	NetflixId	...&#10;&#10;或单平台模式直接粘贴：NetflixId=...; SecureNetflixId=..." required></textarea>
+            </div>
+
+            <button class="btn btn-primary" type="submit">保存并应用 Cookie</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- 推送记录 -->
+      <section id="tab-history" class="tab-view hidden">
+        <div class="page-head">
+          <div>
+            <h1>频道推送记录</h1>
+            <p>检索近期同步与推送至频道的字幕文件</p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div class="filter-bar" id="hist-filters">
+              <button class="chip active" data-src="all">全部</button>
+              <button class="chip" data-src="netflix">Netflix</button>
+              <button class="chip" data-src="amazon">Amazon</button>
+              <button class="chip" data-src="abema">ABEMA</button>
+              <button class="chip" data-src="goindex">GoIndex</button>
+              <button class="chip" data-src="jimaku">Jimaku</button>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input class="input" id="hist-q" placeholder="搜索番名或文件名..." style="width:220px;" />
+              <button class="btn btn-sm" id="btn-hist-search">查询</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>来源</th><th>文件名</th><th>作品</th><th>大小</th><th>状态</th><th>时间</th></tr>
+              </thead>
+              <tbody id="hist-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast-host" id="toast-host"></div>
+
+  <script>
+    const state = {
+      tab: 'overview',
+      watchFilter: 'all',
+      histFilter: 'all',
+      watches: [],
+      subs: [],
+      overview: null,
+    };
+
+    function $(id) { return document.getElementById(id); }
+    function esc(s) {
+      return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+    function fmtSize(b) {
+      if (!b || b <= 0) return '-';
+      if (b < 1024) return `${b} B`;
+      const mb = b / 1048576;
+      return mb < 1 ? `${Math.round(b / 1024)} KB` : `${mb.toFixed(2)} MB`;
+    }
+    function fmtTime(iso) {
+      if (!iso) return '-';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso);
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+    function toast(msg, kind = 'ok') {
+      const el = document.createElement('div');
+      el.className = `toast ${kind}`;
+      el.textContent = msg;
+      $('toast-host').appendChild(el);
+      setTimeout(() => el.remove(), 3400);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+      });
+      if (res.status === 401 && !url.endsWith('/login')) {
+        showLogin();
+        throw new Error('登录已过期，请重新登录');
+      }
+      const text = await res.text();
+      let data = {};
+      try { data = text ? JSON.parse(text) : {}; } catch (_) {}
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function showLogin() {
+      $('app-view').classList.add('hidden');
+      $('login-view').classList.remove('hidden');
+      setTimeout(() => $('login-pwd').focus(), 40);
+    }
+    function showApp() {
+      $('login-view').classList.add('hidden');
+      $('app-view').classList.remove('hidden');
+    }
+
+    function platformTag(p) {
+      const m = {
+        netflix: ['Netflix', 'tag-nf'],
+        amazon: ['Amazon', 'tag-amzn'],
+        abema: ['ABEMA', 'tag-abema'],
+        jimaku: ['Jimaku', 'tag-jimaku'],
+        goindex: ['GoIndex', 'tag-goindex'],
+      }[p] || [p, 'tag-neutral'];
+      return `<span class="tag ${m[1]}">${esc(m[0])}</span>`;
+    }
+
+    function switchTab(tab) {
+      state.tab = tab;
+      document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+      document.querySelectorAll('.tab-view').forEach(v => v.classList.toggle('hidden', v.id !== `tab-${tab}`));
+      if (tab === 'overview') loadOverview();
+      else if (tab === 'watches') loadWatches();
+      else if (tab === 'subscriptions') loadSubs();
+      else if (tab === 'sources') loadSources();
+      else if (tab === 'cookies') loadCookies();
+      else if (tab === 'history') loadHistory();
+    }
+
+    async function loadOverview() {
+      try {
+        const d = await api('/web/api/overview');
+        state.overview = d;
+        $('badge-watches').textContent = d.watches_count;
+        $('badge-subs').textContent = d.subscriptions_count;
+
+        const wOnline = Boolean(d.worker_status);
+        const wRunning = Boolean(d.worker_status && d.worker_status.running);
+        const paused = (d.worker_status && d.worker_status.paused_platforms) || [];
+        $('worker-pill').innerHTML = wOnline
+          ? `<span class="dot ${paused.length ? 'dot-warn' : 'dot-ok'}"></span><span>Worker ${wRunning ? '抓取中' : (paused.length ? `已暂停 ${paused.join(',')}` : '在线')}</span>`
+          : `<span class="dot dot-danger"></span><span>Worker 离线</span>`;
+
+        $('overview-stats').innerHTML = `
+          <div class="stat-cell">
+            <div class="stat-k">频道累计推送</div>
+            <div class="stat-v">${d.channel_pushed_count}</div>
+            <div class="stat-sub">频道推送：${d.channel_enabled ? '已开启' : '未开启'}</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-k">流媒体追更任务</div>
+            <div class="stat-v">${d.watches_count}</div>
+            <div class="stat-sub">支持 Netflix / Amazon / ABEMA</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-k">Jimaku 动态订阅</div>
+            <div class="stat-v">${d.subscriptions_count}</div>
+            <div class="stat-sub">已通知 ${d.notified_count} · 本地落盘 ${d.downloaded_count}</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-k">上次轮询检查</div>
+            <div class="stat-v" style="font-size:16px;padding-top:4px;">${esc(d.last_check_at || '尚未检查')}</div>
+            <div class="stat-sub">间隔 ${d.interval_seconds}s · ${d.checking ? '检查中' : '空闲'}</div>
+          </div>
+        `;
+
+        const st = d.source_stats || {};
+        $('source-bars').innerHTML = [
+          ['Jimaku', st.jimaku || 0],
+          ['GoIndex', st.goindex || 0],
+          ['Netflix', st.netflix || 0],
+          ['Amazon', st.amazon || 0],
+          ['ABEMA', st.abema || 0],
+        ].map(([k, v]) => `<div class="source-metric"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+
+        const plats = ['netflix', 'amazon', 'abema'];
+        const ckMap = (d.cookies && d.cookies.platforms) || {};
+        $('overview-platforms').innerHTML = plats.map(p => {
+          const info = ckMap[p] || { count: 0, key_cookies: [] };
+          const isPaused = paused.includes(p);
+          const statusTag = isPaused
+            ? '<span class="tag tag-danger">认证失效已暂停</span>'
+            : (info.count > 0 || p === 'abema'
+              ? '<span class="tag tag-ok">就绪</span>'
+              : '<span class="tag tag-warn">未配置 Cookie</span>');
+          return `<tr>
+            <td>${platformTag(p)}</td>
+            <td class="mono">${info.count}</td>
+            <td class="mono muted">${info.key_cookies.length ? esc(info.key_cookies.join(', ')) : (p === 'abema' ? '免费番无需登录' : '-')}</td>
+            <td>${statusTag}</td>
+            <td><button class="btn btn-sm" onclick="goUpdateCookie('${p}')">维护 Cookie</button></td>
+          </tr>`;
+        }).join('');
+      } catch (e) {
+        toast(e.message, 'err');
+      }
+    }
+
+    window.goUpdateCookie = function(plat) {
+      $('ck-mode').value = 'merge_platform';
+      $('ck-platform').value = plat;
+      syncCookieModeUi();
+      switchTab('cookies');
+    };
+
+    async function loadWatches() {
+      try {
+        state.watches = await api('/web/api/watches');
+        $('badge-watches').textContent = state.watches.length;
+        renderWatches();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+
+    function renderWatches() {
+      const list = state.watches.filter(w => state.watchFilter === 'all' || w.platform === state.watchFilter);
+      if (!list.length) {
+        $('watches-tbody').innerHTML = `<tr><td colspan="7" class="empty">暂无符合条件的流媒体追更任务</td></tr>`;
+        return;
+      }
+      $('watches-tbody').innerHTML = list.map(w => {
+        const statusHtml = !w.enabled
+          ? '<span class="tag tag-neutral">已停用</span>'
+          : (w.last_error
+            ? `<span class="tag tag-danger">异常</span><div class="err-line">${esc(w.last_error)}</div>`
+            : (w.last_checked_at ? '<span class="tag tag-ok">正常</span>' : '<span class="tag tag-warn">待首检</span>'));
+        return `<tr>
+          <td class="mono muted">#${w.id}</td>
+          <td>${platformTag(w.platform)}</td>
+          <td>
+            <div style="font-weight:500;">${esc(w.title_ja || w.title_en || '待首次识别')}</div>
+            <div class="mono dim" style="font-size:12px;">
+              <a href="${esc(w.source_url)}" target="_blank" rel="noopener" style="color:var(--text-3);text-decoration:none;">${esc(w.series_id)}</a>
+              ${w.anilist_id ? ` · AL:${w.anilist_id}` : ''}
+            </div>
+          </td>
+          <td class="mono">${w.ingested_count}</td>
+          <td>${statusHtml}</td>
+          <td class="mono muted" style="font-size:12px;">${fmtTime(w.last_checked_at)}</td>
+          <td>
+            <div class="actions-cell">
+              <button class="btn btn-sm" onclick="triggerWatch(${w.id})">抓取</button>
+              <button class="btn btn-sm" onclick="toggleWatch(${w.id}, ${!w.enabled})">${w.enabled ? '暂停' : '启用'}</button>
+              <button class="btn btn-sm" onclick="renameWatch(${w.id})">改名</button>
+              <button class="btn btn-sm btn-danger" onclick="deleteWatch(${w.id})">删除</button>
+            </div>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    window.triggerWatch = async (id) => {
+      try { await api(`/web/api/watches/${id}/trigger`, { method: 'POST', body: '{}' }); toast(`已通知 Worker 立即抓取 #${id}`); }
+      catch (e) { toast(e.message, 'err'); }
+    };
+    window.toggleWatch = async (id, enabled) => {
+      try { await api(`/web/api/watches/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) }); toast(enabled ? '已启用追更' : '已暂停追更'); loadWatches(); }
+      catch (e) { toast(e.message, 'err'); }
+    };
+    window.renameWatch = async (id) => {
+      const cur = state.watches.find(w => w.id === id);
+      const next = prompt('输入新的番名（用于文件名与频道标签）：', (cur && cur.title_ja) || '');
+      if (next === null || !next.trim()) return;
+      try { await api(`/web/api/watches/${id}`, { method: 'PATCH', body: JSON.stringify({ title_ja: next.trim() }) }); toast('已更新番名'); loadWatches(); }
+      catch (e) { toast(e.message, 'err'); }
+    };
+    window.deleteWatch = async (id) => {
+      if (!confirm(`确定删除追更任务 #${id}？`)) return;
+      try { await api(`/web/api/watches/${id}`, { method: 'DELETE' }); toast('已删除追更任务'); loadWatches(); }
+      catch (e) { toast(e.message, 'err'); }
+    };
+
+    async function loadSubs() {
+      try {
+        state.subs = await api('/web/api/subscriptions');
+        $('badge-subs').textContent = state.subs.length;
+        renderSubs();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+
+    function renderSubs() {
+      if (!state.subs.length) {
+        $('subs-tbody').innerHTML = `<tr><td colspan="6" class="empty">当前没有 Jimaku 动态订阅，可在上方搜索添加</td></tr>`;
+        return;
+      }
+      $('subs-tbody').innerHTML = state.subs.map(s => {
+        const adlLabel = s.auto_download === null ? '跟随全局' : (s.auto_download ? '开' : '关');
+        const nextAdl = s.auto_download === null ? true : (s.auto_download ? false : null);
+        return `<tr>
+          <td>
+            <div style="font-weight:500;">${esc(s.title || '未命名订阅')}</div>
+            <div class="mono dim" style="font-size:12px;">
+              <a href="https://jimaku.cc/entry/${s.entry_id}" target="_blank" rel="noopener" style="color:var(--text-3);text-decoration:none;">Entry ${s.entry_id}</a>
+            </div>
+          </td>
+          <td class="mono muted">${s.keywords && s.keywords.length ? esc(s.keywords.join(' | ')) : '全部'}</td>
+          <td><button class="btn btn-sm" onclick="patchSub(${s.entry_id}, {muted:${!s.muted}})">${s.muted ? '已静音' : '开启'}</button></td>
+          <td><button class="btn btn-sm" onclick="patchSub(${s.entry_id}, {auto_download:${JSON.stringify(nextAdl)}})">${adlLabel}</button></td>
+          <td><button class="btn btn-sm" onclick="patchSub(${s.entry_id}, {send_file:${!s.send_file}})">${s.send_file ? '开' : '关'}</button></td>
+          <td>
+            <div class="actions-cell">
+              <button class="btn btn-sm" onclick="editSubKeywords(${s.entry_id})">改规则</button>
+              <button class="btn btn-sm btn-danger" onclick="deleteSub(${s.entry_id})">退订</button>
+            </div>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    window.patchSub = async (entryId, body) => {
+      try { await api(`/web/api/subscriptions/${entryId}`, { method: 'PATCH', body: JSON.stringify(body) }); toast('已保存策略'); loadSubs(); }
+      catch (e) { toast(e.message, 'err'); }
+    };
+    window.editSubKeywords = async (entryId) => {
+      const cur = state.subs.find(s => s.entry_id === entryId);
+      const raw = prompt('输入文件名过滤关键词（用 | 分隔，留空表示不过滤）：', (cur && cur.keywords || []).join('|'));
+      if (raw === null) return;
+      const keywords = raw.split('|').map(x => x.trim()).filter(Boolean);
+      await patchSub(entryId, { keywords });
+    };
+    window.deleteSub = async (entryId) => {
+      if (!confirm(`确定退订 Entry ${entryId}？`)) return;
+      try { await api(`/web/api/subscriptions/${entryId}`, { method: 'DELETE' }); toast('已退订'); loadSubs(); }
+      catch (e) { toast(e.message, 'err'); }
+    };
+    window.addSubFromSearch = async (entryId, title) => {
+      const keywords = $('j-keywords').value.split('|').map(x => x.trim()).filter(Boolean);
+      try {
+        await api('/web/api/subscriptions', { method: 'POST', body: JSON.stringify({ entry_id: entryId, title, keywords }) });
+        toast(`已订阅 ${title}`);
+        loadSubs();
+      } catch (e) { toast(e.message, 'err'); }
+    };
+
+    async function loadSources() {
+      try {
+        const s = await api('/web/api/sources');
+        $('src-jimaku-enabled').checked = Boolean(s.jimaku_enabled);
+        $('src-goindex-enabled').checked = Boolean(s.goindex_enabled);
+        $('src-goindex-url').value = s.goindex_base_url || '';
+        $('src-goindex-pwd').value = '';
+        $('src-goindex-pwd').placeholder = s.goindex_password_set ? '已设置密码（留空保持不变）' : '未设置密码（可留空）';
+      } catch (e) { toast(e.message, 'err'); }
+    }
+
+    async function loadCookies() {
+      try {
+        const c = await api('/web/api/cookies');
+        $('ck-updated-at').textContent = c.updated_at ? `文件更新于 ${c.updated_at} · 共 ${c.total_cookies} 条` : '尚未创建 cookies.txt';
+        const plats = ['netflix', 'amazon', 'abema'];
+        $('cookies-tbody').innerHTML = plats.map(p => {
+          const info = (c.platforms && c.platforms[p]) || { count: 0, domains: [], key_cookies: [] };
+          return `<tr>
+            <td>${platformTag(p)}</td>
+            <td class="mono">${info.count}</td>
+            <td class="mono muted" style="font-size:12px;">${info.domains.length ? esc(info.domains.join(', ')) : '-'}</td>
+            <td class="mono">${info.key_cookies.length ? `<span class="tag tag-ok">${esc(info.key_cookies.join(', '))}</span>` : (p === 'abema' ? '<span class="tag tag-neutral">可选（免费番免登）</span>' : '<span class="tag tag-warn">缺失</span>')}</td>
+            <td><button class="btn btn-sm btn-danger" onclick="clearPlatformCookie('${p}')" ${info.count ? '' : 'disabled'}>清空</button></td>
+          </tr>`;
+        }).join('');
+      } catch (e) { toast(e.message, 'err'); }
+    }
+
+    window.clearPlatformCookie = async (plat) => {
+      if (!confirm(`确定清空 ${plat} 的本地 Cookie？`)) return;
+      try { await api(`/web/api/cookies/${plat}`, { method: 'DELETE' }); toast(`已清空 ${plat} Cookie`); loadCookies(); }
+      catch (e) { toast(e.message, 'err'); }
+    };
+
+    async function loadHistory() {
+      try {
+        const q = encodeURIComponent($('hist-q').value.trim());
+        const list = await api(`/web/api/history?source=${encodeURIComponent(state.histFilter)}&q=${q}&limit=100`);
+        if (!list.length) {
+          $('hist-tbody').innerHTML = `<tr><td colspan="6" class="empty">暂无匹配的推送记录</td></tr>`;
+          return;
+        }
+        $('hist-tbody').innerHTML = list.map(r => {
+          const st = r.pushed === 1 ? '<span class="tag tag-ok">已推送</span>' : (r.pushed === 0 ? '<span class="tag tag-warn">待重试</span>' : '<span class="tag tag-danger">死信</span>');
+          return `<tr>
+            <td>${platformTag(r.source)}</td>
+            <td class="mono" style="max-width:420px;word-break:break-all;">${esc(r.file_name)}</td>
+            <td class="muted">${esc(r.entry_name)}</td>
+            <td class="mono muted">${fmtSize(r.file_size)}</td>
+            <td>${st}</td>
+            <td class="mono muted" style="font-size:12px;">${fmtTime(r.pushed_at)}</td>
+          </tr>`;
+        }).join('');
+      } catch (e) { toast(e.message, 'err'); }
+    }
+
+    function syncCookieModeUi() {
+      $('ck-plat-wrap').classList.toggle('hidden', $('ck-mode').value !== 'merge_platform');
+    }
+
+    // Event bindings
+    $('login-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      $('login-err').classList.add('hidden');
+      try {
+        await api('/web/api/login', { method: 'POST', body: JSON.stringify({ password: $('login-pwd').value }) });
+        $('login-pwd').value = '';
+        showApp();
+        switchTab('overview');
+      } catch (e) {
+        $('login-err').textContent = e.message;
+        $('login-err').classList.remove('hidden');
+      }
+    });
+
+    $('logout-btn').addEventListener('click', async () => {
+      await api('/web/api/logout', { method: 'POST', body: '{}' }).catch(() => {});
+      showLogin();
+    });
+
+    $('nav-tabs').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.nav-btn');
+      if (btn && btn.dataset.tab) switchTab(btn.dataset.tab);
+    });
+
+    $('btn-refresh-overview').addEventListener('click', loadOverview);
+    $('btn-refresh-watches').addEventListener('click', loadWatches);
+    $('btn-refresh-subs').addEventListener('click', loadSubs);
+    $('btn-refresh-cookies').addEventListener('click', loadCookies);
+
+    $('btn-checknow').addEventListener('click', async () => {
+      try {
+        await api('/web/api/checknow', { method: 'POST', body: '{}' });
+        toast('已触发 Jimaku / GoIndex / 流媒体全量检查');
+        setTimeout(loadOverview, 1500);
+      } catch (e) { toast(e.message, 'err'); }
+    });
+
+    $('watch-add-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const input = $('w-input').value.trim();
+      const title_ja = $('w-title').value.trim() || null;
+      const anilist_id = $('w-anilist').value.trim() ? Number($('w-anilist').value.trim()) : null;
+      try {
+        const created = await api('/web/api/watches', {
+          method: 'POST',
+          body: JSON.stringify({ input, title_ja, anilist_id, trigger_now: true }),
+        });
+        $('w-input').value = '';
+        $('w-title').value = '';
+        $('w-anilist').value = '';
+        toast(`已添加 ${created.platform} 追更 #${created.id}，已触发抓取`);
+        loadWatches();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+
+    $('watch-filters').addEventListener('click', (ev) => {
+      const c = ev.target.closest('.chip');
+      if (!c) return;
+      state.watchFilter = c.dataset.plat;
+      $('watch-filters').querySelectorAll('.chip').forEach(x => x.classList.toggle('active', x === c));
+      renderWatches();
+    });
+
+    $('jimaku-search-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const q = $('j-query').value.trim();
+      if (!q) return;
+      const box = $('jimaku-search-results');
+      box.classList.remove('hidden');
+      box.innerHTML = '<div class="empty">正在检索 Jimaku...</div>';
+      try {
+        const items = await api(`/web/api/jimaku/search?q=${encodeURIComponent(q)}`);
+        if (!items.length) {
+          box.innerHTML = '<div class="empty">未找到匹配作品</div>';
+          return;
+        }
+        box.innerHTML = items.map(it => {
+          const title = it.english_name || it.name;
+          const sub = it.japanese_name && it.japanese_name !== title ? ` · ${it.japanese_name}` : '';
+          return `<div class="search-row">
+            <div>
+              <div style="font-weight:500;">${esc(title)}</div>
+              <div class="mono dim" style="font-size:12px;">Entry ${it.id}${esc(sub)}</div>
+            </div>
+            <button type="button" class="btn btn-sm btn-primary" onclick='addSubFromSearch(${it.id}, ${JSON.stringify(title)})'>订阅</button>
+          </div>`;
+        }).join('');
+      } catch (e) {
+        box.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+      }
+    });
+
+    $('sources-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const body = {
+        jimaku_enabled: $('src-jimaku-enabled').checked,
+        goindex_enabled: $('src-goindex-enabled').checked,
+        goindex_base_url: $('src-goindex-url').value.trim(),
+      };
+      if ($('src-goindex-pwd').value.trim()) {
+        body.goindex_password = $('src-goindex-pwd').value.trim();
+      }
+      try {
+        await api('/web/api/sources', { method: 'PUT', body: JSON.stringify(body) });
+        toast('字幕订阅源配置已保存并生效');
+        loadSources();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+
+    $('btn-test-goindex').addEventListener('click', async () => {
+      $('goindex-test-out').textContent = '正在探测 GoIndex 站点...';
+      try {
+        const res = await api('/web/api/sources/test-goindex', {
+          method: 'POST',
+          body: JSON.stringify({
+            goindex_base_url: $('src-goindex-url').value.trim() || null,
+            goindex_password: $('src-goindex-pwd').value.trim() || null,
+          }),
+        });
+        $('goindex-test-out').innerHTML = `<span class="tag tag-ok">连通正常 · 检测到 ${res.count} 个字幕文件</span>`;
+      } catch (e) {
+        $('goindex-test-out').innerHTML = `<span class="tag tag-danger">${esc(e.message)}</span>`;
+      }
+    });
+
+    $('ck-mode').addEventListener('change', syncCookieModeUi);
+    $('ck-pick-file').addEventListener('click', () => $('ck-file-input').click());
+    $('ck-file-input').addEventListener('change', async (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      $('ck-content').value = await f.text();
+      toast(`已载入文件 ${f.name}，请点击「保存并应用 Cookie」`);
+      ev.target.value = '';
+    });
+    const dz = $('ck-dropzone');
+    dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
+    dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+    dz.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      dz.classList.remove('dragover');
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (!f) return;
+      $('ck-content').value = await f.text();
+      toast(`已载入文件 ${f.name}`);
+    });
+
+    $('cookie-save-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const mode = $('ck-mode').value;
+      const platform = mode === 'merge_platform' ? $('ck-platform').value : null;
+      const content = $('ck-content').value;
+      const trigger = $('ck-trigger').checked;
+      try {
+        const res = await api('/web/api/cookies', {
+          method: 'POST',
+          body: JSON.stringify({ mode, platform, content, trigger }),
+        });
+        $('ck-content').value = '';
+        toast(`Cookie 已保存（共 ${res.summary.total_cookies} 条有效记录）`);
+        loadCookies();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+
+    $('hist-filters').addEventListener('click', (ev) => {
+      const c = ev.target.closest('.chip');
+      if (!c) return;
+      state.histFilter = c.dataset.src;
+      $('hist-filters').querySelectorAll('.chip').forEach(x => x.classList.toggle('active', x === c));
+      loadHistory();
+    });
+    $('btn-hist-search').addEventListener('click', loadHistory);
+    $('hist-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadHistory(); });
+
+    (async () => {
+      syncCookieModeUi();
+      try {
+        const me = await api('/web/api/me');
+        if (me.authenticated) {
+          showApp();
+          switchTab('overview');
+        } else {
+          showLogin();
+        }
+      } catch (_) {
+        showLogin();
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,15 +1,18 @@
-//! Bot 命令定义与 handler
+//! Bot 命令定义、私聊主控台视图与非命令链接直发识别
 
 use teloxide::prelude::*;
-use teloxide::types::ParseMode;
-use teloxide::utils::command::BotCommands;
+use teloxide::types::{ChatAction, ParseMode};
 use tracing::{error, warn};
 
-use crate::bot::keyboards::{entry_selection_keyboard, subscription_panel};
-use crate::bot::text::{display_entry_title, format_subscriptions, html_escape, subscription_card};
-use crate::bot::AppState;
-use crate::database::Subscription;
-/// /sub 多结果选择的短 token（callback_data 有 64 字节上限）
+use crate::bot::keyboards::{
+    entry_selection_keyboard, home_menu_keyboard, quick_watch_keyboard, status_keyboard,
+    subs_list_keyboard, watches_list_keyboard,
+};
+use crate::bot::text::{display_entry_title, format_subscriptions, html_attr_escape, html_escape};
+use crate::bot::{no_link_preview, put_quick_watch, AppState, QuickWatchDraft};
+use crate::database::{StreamingWatch, Subscription};
+
+/// /sub 多结果选择或快捷链接追更的短 token（callback_data 有 64 字节上限）
 pub fn new_search_token() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
 }
@@ -19,38 +22,44 @@ mod cmd_def {
     use teloxide::utils::command::BotCommands;
 
     #[derive(BotCommands, Clone)]
-    #[command(rename_rule = "lowercase", description = "Jimaku 字幕订阅 Bot 命令:\n")]
+    #[command(rename_rule = "lowercase", description = "Jimaku 字幕订阅 Bot 命令")]
     pub enum Command {
-        #[command(description = "显示帮助信息")]
-        Help,
-        #[command(description = "查看服务状态")]
+        #[command(description = "打开私聊主控台")]
+        Start,
+        #[command(description = "打开交互式管理菜单")]
+        Menu,
+        #[command(description = "查看服务与字幕源状态")]
         Status,
-        #[command(description = "立即触发一次检查")]
+        #[command(description = "立即触发全量检查")]
         Checknow,
-        #[command(description = "下载指定 entry 的全部字幕 /download <entry_id>")]
-        Download(String),
+        #[command(description = "添加流媒体追更（Netflix/Amazon/ABEMA）")]
+        Watch(String),
+        #[command(description = "管理流媒体追更列表")]
+        Watches,
+        #[command(description = "取消流媒体追更")]
+        Unwatch(String),
         #[command(
             rename = "sub",
             alias = "subscribe",
             hide_aliases,
-            description = "添加订阅 /sub <entry_id|作品名> [-r NF|Netflix|ATX]"
+            description = "搜索并订阅 Jimaku 番剧"
         )]
         Sub(String),
         #[command(
             rename = "unsub",
             alias = "unsubscribe",
             hide_aliases,
-            description = "取消订阅 /unsub <作品名|entry_id>"
+            description = "取消 Jimaku 订阅"
         )]
         Unsub(String),
-        #[command(description = "列出当前订阅")]
+        #[command(description = "管理 Jimaku 动态订阅")]
         Listsubs,
-        #[command(description = "添加流媒体追更 /watch <Netflix或Amazon链接> [番名]")]
-        Watch(String),
-        #[command(description = "列出当前流媒体追更任务")]
-        Watches,
-        #[command(description = "删除流媒体追更 /unwatch <id|剧集ID>")]
-        Unwatch(String),
+        #[command(description = "下载指定 Entry 的全部字幕")]
+        Download(String),
+        #[command(description = "获取管理后台 WebUI 入口")]
+        Webui,
+        #[command(description = "查看使用帮助与命令示例")]
+        Help,
     }
 }
 pub use cmd_def::Command;
@@ -67,14 +76,46 @@ pub async fn answer(bot: Bot, msg: Message, cmd: Command, state: AppState) -> Re
     }
 
     match cmd {
+        Command::Start | Command::Menu => {
+            let text = build_home_text(&state).await;
+            bot.send_message(chat_id, text)
+                .parse_mode(ParseMode::Html)
+                .link_preview_options(no_link_preview())
+                .reply_markup(home_menu_keyboard(state.webui_url()))
+                .await?;
+        }
         Command::Help => {
-            bot.send_message(chat_id, Command::descriptions().to_string())
+            bot.send_message(chat_id, build_help_text(&state))
+                .parse_mode(ParseMode::Html)
+                .link_preview_options(no_link_preview())
+                .reply_markup(home_menu_keyboard(state.webui_url()))
+                .await?;
+        }
+        Command::Webui => {
+            let text = match state.webui_url() {
+                Some(url) => format!(
+                    "🌐 <b>管理后台 WebUI</b>\n\n\
+                    地址：<a href=\"{}\">{}</a>\n\
+                    可在后台管理 Jimaku 订阅、流媒体追更（Netflix/Amazon/ABEMA）、字幕订阅源开关及手动维护 Cookie。",
+                    html_attr_escape(url),
+                    html_escape(url)
+                ),
+                None => "🌐 <b>管理后台 WebUI</b>\n\n\
+                    服务已内嵌管理后台（默认宿主端口 <code>8088</code>），可在服务器 <code>.env</code> 中配置 <code>WEBUI_URL=https://你的域名</code> 后在此显示一键直跳按钮。"
+                    .to_string(),
+            };
+            bot.send_message(chat_id, text)
+                .parse_mode(ParseMode::Html)
+                .link_preview_options(no_link_preview())
+                .reply_markup(home_menu_keyboard(state.webui_url()))
                 .await?;
         }
         Command::Status => match build_status_text(&state).await {
             Ok(text) => {
                 bot.send_message(chat_id, text)
                     .parse_mode(ParseMode::Html)
+                    .link_preview_options(no_link_preview())
+                    .reply_markup(status_keyboard(state.webui_url()))
                     .await?;
             }
             Err(e) => {
@@ -90,20 +131,38 @@ pub async fn answer(bot: Bot, msg: Message, cmd: Command, state: AppState) -> Re
                 return Ok(());
             }
 
-            bot.send_message(chat_id, "🔍 正在触发检查...").await?;
+            let _ = bot.send_chat_action(chat_id, ChatAction::Typing).await;
+            let status_msg = bot
+                .send_message(
+                    chat_id,
+                    "🔍 正在触发全量检查（Jimaku + GoIndex + 流媒体）...",
+                )
+                .await?;
 
             match state.scheduler.try_check_now(&state.cancel).await {
                 Ok(true) => {
-                    trigger_streaming_worker(&state);
-                    bot.send_message(chat_id, "✅ 检查完成").await?;
+                    trigger_streaming_worker(&state, None);
+                    let _ = bot
+                        .edit_message_text(
+                            chat_id,
+                            status_msg.id,
+                            "✅ 检查已完成，并已通知流媒体 Worker 执行抓取",
+                        )
+                        .await;
                 }
                 Ok(false) => {
-                    bot.send_message(chat_id, "⏳ 当前已有检查任务正在运行，请稍候")
-                        .await?;
+                    let _ = bot
+                        .edit_message_text(
+                            chat_id,
+                            status_msg.id,
+                            "⏳ 当前已有检查任务正在运行，请稍候",
+                        )
+                        .await;
                 }
                 Err(e) => {
-                    bot.send_message(chat_id, format!("❌ 检查失败: {}", e))
-                        .await?;
+                    let _ = bot
+                        .edit_message_text(chat_id, status_msg.id, format!("❌ 检查失败: {}", e))
+                        .await;
                 }
             }
         }
@@ -113,50 +172,145 @@ pub async fn answer(bot: Bot, msg: Message, cmd: Command, state: AppState) -> Re
         Command::Watch(args) => handle_watch(&bot, chat_id, &state, &args).await?,
         Command::Watches => handle_list_watches(&bot, chat_id, &state).await?,
         Command::Unwatch(args) => handle_unwatch(&bot, chat_id, &state, &args).await?,
-        Command::Listsubs => match state.db.list_subscriptions().await {
-            Ok(subs) if subs.is_empty() => {
-                bot.send_message(chat_id, "📭 当前没有动态订阅").await?;
-            }
-            Ok(subs) => {
-                const MAX_PANELS: usize = 20;
-                for (idx, sub) in subs.iter().take(MAX_PANELS).enumerate() {
-                    if idx > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-                    }
-                    bot.send_message(chat_id, subscription_card(sub))
-                        .parse_mode(ParseMode::Html)
-                        .reply_markup(subscription_panel(sub))
-                        .await?;
-                }
-                if subs.len() > MAX_PANELS {
-                    bot.send_message(
-                        chat_id,
-                        format!(
-                            "…其余 {} 个订阅请用 /unsub <entry_id> 管理",
-                            subs.len() - MAX_PANELS
-                        ),
-                    )
-                    .await?;
-                }
-            }
-            Err(e) => {
-                error!("Failed to list subscriptions: {}", e);
-                bot.send_message(chat_id, format!("❌ 订阅列表查询失败: {}", e))
-                    .await?;
-            }
-        },
+        Command::Listsubs => handle_list_subs(&bot, chat_id, &state).await?,
     }
 
     Ok(())
 }
 
-async fn build_status_text(state: &AppState) -> anyhow::Result<String> {
+/// 非命令文本消息处理：直接粘贴 Netflix / Amazon / ABEMA 链接时弹出「一键加入追更」确认卡片
+pub async fn handle_plain_message(bot: Bot, msg: Message, state: AppState) -> ResponseResult<()> {
+    let chat_id = msg.chat.id;
+    if !state.is_allowed(chat_id) {
+        return Ok(());
+    }
+    let Some(text) = msg.text().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if text.starts_with('/') {
+        return Ok(());
+    }
+
+    // 尝试提取文本中的第一个流媒体 URL（可附带番名与 -a anilist_id）
+    let Ok(parsed) = parse_watch_args(text) else {
+        return Ok(());
+    };
+
+    let token = new_search_token();
+    let title_line = parsed
+        .title_ja
+        .as_deref()
+        .map(|t| format!("\n📺 番名: <b>{}</b>", html_escape(t)))
+        .unwrap_or_else(|| "\n📺 番名: <i>首次抓取自动识别</i>".to_string());
+
+    let card = format!(
+        "🔗 <b>识别到流媒体剧集链接</b>\n\n\
+        🎬 平台: <code>{}</code>\n\
+        🆔 ID: <code>{}</code>{}\n\
+        🌐 <a href=\"{}\">查看详情页</a>\n\n\
+        点击下方按钮即可加入日字自动追更并立即抓取：",
+        parsed.platform,
+        html_escape(&parsed.series_id),
+        title_line,
+        html_attr_escape(&parsed.source_url)
+    );
+
+    put_quick_watch(
+        token.clone(),
+        QuickWatchDraft {
+            chat_id: chat_id.0,
+            platform: parsed.platform,
+            series_id: parsed.series_id,
+            source_url: parsed.source_url,
+            title_ja: parsed.title_ja,
+            anilist_id: parsed.anilist_id,
+        },
+    )
+    .await;
+
+    bot.send_message(chat_id, card)
+        .parse_mode(ParseMode::Html)
+        .link_preview_options(no_link_preview())
+        .reply_markup(quick_watch_keyboard(&token))
+        .await?;
+    Ok(())
+}
+
+pub async fn build_home_text(state: &AppState) -> String {
+    let subs_count = state
+        .db
+        .list_subscriptions()
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let watches = state
+        .db
+        .list_streaming_watches(false)
+        .await
+        .unwrap_or_default();
+    let enabled_watches = watches.iter().filter(|w| w.enabled).count();
+    let pushed = state.db.get_channel_pushed_count().await.unwrap_or(0);
+
+    format!(
+        "🎛 <b>Jimaku 字幕订阅中控台</b>\n\n\
+        📡 频道累计推送: <code>{}</code>\n\
+        🎞 流媒体追更: <code>{}</code> 启用 / 共 <code>{}</code>（Netflix · Amazon · ABEMA）\n\
+        📋 Jimaku 订阅: <code>{}</code>\n\n\
+        💡 <i>小技巧：直接粘贴 Netflix / Amazon / ABEMA 链接发给我，即可弹出「一键加入追更」按钮。</i>",
+        pushed,
+        enabled_watches,
+        watches.len(),
+        subs_count
+    )
+}
+
+fn build_help_text(state: &AppState) -> String {
+    let webui_hint = state
+        .webui_url()
+        .map(|u| {
+            format!(
+                "\n🌐 <b>WebUI 后台</b>: <a href=\"{}\">{}</a>",
+                html_attr_escape(u),
+                html_escape(u)
+            )
+        })
+        .unwrap_or_default();
+
+    format!(
+        "📖 <b>Jimaku 字幕 Bot 使用指南</b>{}\n\n\
+        <b>常用入口</b>\n\
+        • <code>/menu</code> — 打开单消息交互主控台\n\
+        • <code>/status</code> — 查看各字幕源与推送统计\n\
+        • <code>/watches</code> — 分页管理流媒体追更（启停 / 立即抓取 / 删除）\n\
+        • <code>/listsubs</code> — 分页管理 Jimaku 订阅策略\n\
+        • <code>/checknow</code> — 立即执行全量检查\n\
+        • <code>/webui</code> — 获取管理后台与手动 Cookie 维护入口\n\n\
+        <blockquote expandable><b>流媒体追更命令示例</b>\n\
+        • <code>/watch https://www.netflix.com/title/83137344 [番名]</code>\n\
+        • <code>/watch https://www.amazon.co.jp/gp/video/detail/B0XXXXXXXX</code>\n\
+        • <code>/watch https://abema.tv/video/title/26-214 [番名]</code>\n\
+        • <code>/watch nf 83137344 -a 154587</code>\n\
+        • <code>/unwatch &lt;编号|剧集ID&gt;</code>\n\n\
+        <b>Jimaku 订阅命令示例</b>\n\
+        • <code>/sub &lt;作品名|entry_id&gt; [-r NF|Netflix|ATX]</code>\n\
+        • <code>/unsub &lt;作品名|entry_id&gt;</code>\n\
+        • <code>/download &lt;entry_id&gt;</code></blockquote>",
+        webui_hint
+    )
+}
+
+pub async fn build_status_text(state: &AppState) -> anyhow::Result<String> {
     let notified = state.db.get_notified_files_count().await?;
     let downloaded = state.db.get_downloaded_count().await?;
     let channel_pushed = state.db.get_channel_pushed_count().await?;
     let last_check = state.db.get_last_check_time().await?;
     let subs = state.db.list_subscriptions().await?;
-    let subs_str = format_subscriptions(&subs);
+    let watches = state.db.list_streaming_watches(false).await?;
+    let stats = state.db.get_source_stats().await.unwrap_or_default();
+    let src = state
+        .db
+        .get_effective_source_settings(&state.config)
+        .await?;
 
     let last_check_str = match last_check {
         Some(ts) => chrono::DateTime::from_timestamp(ts, 0)
@@ -165,25 +319,143 @@ async fn build_status_text(state: &AppState) -> anyhow::Result<String> {
         None => "尚未检查".to_string(),
     };
 
-    let goindex_str = if state.config.goindex.enabled {
-        format!(
-            "开启 (<code>{}</code>)",
-            html_escape(&state.config.goindex.base_url)
-        )
+    let jimaku_str = if src.jimaku_enabled {
+        "开启"
+    } else {
+        "关闭"
+    };
+    let goindex_str = if src.goindex_enabled {
+        format!("开启 (<code>{}</code>)", html_escape(&src.goindex_base_url))
     } else {
         "关闭".to_string()
     };
 
+    let subs_block = if subs.is_empty() {
+        "暂无动态订阅".to_string()
+    } else {
+        format!(
+            "<blockquote expandable>{}</blockquote>",
+            format_subscriptions(&subs)
+        )
+    };
+
     Ok(format!(
-        "📊 <b>服务状态</b>\n\n\
-        🔔 已通知字幕: <code>{}</code>\n\
-        📡 频道已推送: <code>{}</code>\n\
-        ⬇️ 已下载字幕: <code>{}</code>\n\
-        🌐 GoIndex 同步: {}\n\
+        "📊 <b>服务状态总览</b>\n\n\
+        📡 频道累计推送: <code>{}</code>\n\
+        ├ Jimaku <code>{}</code> · GoIndex <code>{}</code>\n\
+        └ NF <code>{}</code> · AMZN <code>{}</code> · ABEMA <code>{}</code>\n\
+        🔔 私聊已通知: <code>{}</code> · ⬇️ 本地下载: <code>{}</code>\n\
+        🎞 流媒体追更: <code>{}</code> 项 · 📋 动态订阅: <code>{}</code> 项\n\
+        🌐 Jimaku: <code>{}</code> · GoIndex: {}\n\
         ⏰ 上次检查: <code>{}</code>\n\n\
-        📋 <b>动态订阅</b>\n{}",
-        notified, channel_pushed, downloaded, goindex_str, last_check_str, subs_str
+        {}",
+        channel_pushed,
+        stats.jimaku,
+        stats.goindex,
+        stats.netflix,
+        stats.amazon,
+        stats.abema,
+        notified,
+        downloaded,
+        watches.len(),
+        subs.len(),
+        jimaku_str,
+        goindex_str,
+        last_check_str,
+        subs_block
     ))
+}
+
+pub fn build_subs_list_text(subs: &[Subscription], page: usize) -> String {
+    if subs.is_empty() {
+        return "📭 <b>当前没有 Jimaku 动态订阅</b>\n\n使用 <code>/sub 作品名</code> 添加，或在 WebUI 后台搜索订阅。".to_string();
+    }
+    let total_pages = subs.len().div_ceil(crate::bot::keyboards::PAGE_SIZE).max(1);
+    let page = page.min(total_pages - 1);
+    format!(
+        "📋 <b>Jimaku 动态订阅</b>（共 <code>{}</code> 项，第 <code>{}/{}</code> 页）\n\
+        点击下方作品即可原地调整静音、自动下载、发文件或退订：",
+        subs.len(),
+        page + 1,
+        total_pages
+    )
+}
+
+pub fn build_watches_list_text(watches: &[StreamingWatch], page: usize) -> String {
+    if watches.is_empty() {
+        return "📭 <b>当前没有流媒体日字追更任务</b>\n\n直接发送 Netflix / Amazon / ABEMA 剧集链接，或使用 <code>/watch &lt;链接&gt;</code> 添加。".to_string();
+    }
+    let total_pages = watches
+        .len()
+        .div_ceil(crate::bot::keyboards::PAGE_SIZE)
+        .max(1);
+    let page = page.min(total_pages - 1);
+    format!(
+        "🎞 <b>流媒体日字追更列表</b>（共 <code>{}</code> 项，第 <code>{}/{}</code> 页）\n\
+        点击条目可原地查看状态、立即抓取、暂停或删除：",
+        watches.len(),
+        page + 1,
+        total_pages
+    )
+}
+
+pub fn build_watch_detail_card(watch: &StreamingWatch, ingested_count: usize) -> String {
+    let title = watch
+        .title_ja
+        .as_deref()
+        .or(watch.title_en.as_deref())
+        .unwrap_or("待首次识别");
+    let state_str = if !watch.enabled {
+        "⏸ 已暂停".to_string()
+    } else if let Some(ref err) = watch.last_error {
+        format!("⚠️ 异常: <code>{}</code>", html_escape(err))
+    } else if watch.last_checked_at.is_some() {
+        "✅ 运行正常".to_string()
+    } else {
+        "⏳ 待首次检查".to_string()
+    };
+    let checked = watch
+        .last_checked_at
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| crate::bot::text::format_time(dt.with_timezone(&chrono::Utc)))
+        .unwrap_or_else(|| "尚未检查".to_string());
+
+    format!(
+        "🎞 <b>{}</b>\n\n\
+        🆔 编号: <code>#{}</code> · 平台: <code>{}</code>\n\
+        🔑 剧集 ID: <code>{}</code>\n\
+        📦 已抓取推送: <code>{}</code> 集\n\
+        📡 状态: {}\n\
+        ⏰ 上次检查: <code>{}</code>\n\
+        🔗 <a href=\"{}\">打开原站详情页</a>",
+        html_escape(title),
+        watch.id,
+        html_escape(&watch.platform),
+        html_escape(&watch.series_id),
+        ingested_count,
+        state_str,
+        checked,
+        html_attr_escape(&watch.source_url)
+    )
+}
+
+async fn handle_list_subs(bot: &Bot, chat_id: ChatId, state: &AppState) -> ResponseResult<()> {
+    match state.db.list_subscriptions().await {
+        Ok(subs) => {
+            bot.send_message(chat_id, build_subs_list_text(&subs, 0))
+                .parse_mode(ParseMode::Html)
+                .link_preview_options(no_link_preview())
+                .reply_markup(subs_list_keyboard(&subs, 0))
+                .await?;
+        }
+        Err(e) => {
+            error!("Failed to list subscriptions: {}", e);
+            bot.send_message(chat_id, format!("❌ 订阅列表查询失败: {}", e))
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn handle_download(
@@ -195,24 +467,32 @@ async fn handle_download(
     let entry_id = match args.trim().parse::<i64>() {
         Ok(entry_id) => entry_id,
         Err(_) => {
-            bot.send_message(chat_id, "用法: /download <entry_id>")
+            bot.send_message(chat_id, "用法: <code>/download &lt;entry_id&gt;</code>")
+                .parse_mode(ParseMode::Html)
                 .await?;
             return Ok(());
         }
     };
 
-    bot.send_message(
-        chat_id,
-        format!("⬇️ 正在下载 Entry <code>{}</code> 的全部字幕...", entry_id),
-    )
-    .parse_mode(ParseMode::Html)
-    .await?;
+    let _ = bot.send_chat_action(chat_id, ChatAction::Typing).await;
+    let progress_msg = bot
+        .send_message(
+            chat_id,
+            format!("⬇️ 正在下载 Entry <code>{}</code> 的全部字幕...", entry_id),
+        )
+        .parse_mode(ParseMode::Html)
+        .await?;
 
     let entry = match state.jimaku.get_entry_by_id(entry_id).await {
         Ok(entry) => entry,
         Err(e) => {
-            bot.send_message(chat_id, format!("❌ 查询 Jimaku entry 失败: {}", e))
-                .await?;
+            let _ = bot
+                .edit_message_text(
+                    chat_id,
+                    progress_msg.id,
+                    format!("❌ 查询 Jimaku entry 失败: {}", e),
+                )
+                .await;
             return Ok(());
         }
     };
@@ -220,30 +500,42 @@ async fn handle_download(
     let files = match state.jimaku.get_entry_files(entry_id).await {
         Ok(files) => files,
         Err(e) => {
-            bot.send_message(chat_id, format!("❌ 查询字幕文件失败: {}", e))
-                .await?;
+            let _ = bot
+                .edit_message_text(
+                    chat_id,
+                    progress_msg.id,
+                    format!("❌ 查询字幕文件失败: {}", e),
+                )
+                .await;
             return Ok(());
         }
     };
 
     if files.is_empty() {
-        bot.send_message(
-            chat_id,
-            format!(
-                "ℹ️ <b>{}</b> 没有可下载的字幕文件",
-                html_escape(&display_entry_title(&entry))
-            ),
-        )
-        .parse_mode(ParseMode::Html)
-        .await?;
+        let _ = bot
+            .edit_message_text(
+                chat_id,
+                progress_msg.id,
+                format!(
+                    "ℹ️ <b>{}</b> 没有可下载的字幕文件",
+                    html_escape(&display_entry_title(&entry))
+                ),
+            )
+            .parse_mode(ParseMode::Html)
+            .await;
         return Ok(());
     }
 
     let downloaded_urls = match state.db.get_downloaded_urls(entry_id).await {
         Ok(urls) => urls,
         Err(e) => {
-            bot.send_message(chat_id, format!("❌ 查询下载记录失败: {}", e))
-                .await?;
+            let _ = bot
+                .edit_message_text(
+                    chat_id,
+                    progress_msg.id,
+                    format!("❌ 查询下载记录失败: {}", e),
+                )
+                .await;
             return Ok(());
         }
     };
@@ -297,9 +589,7 @@ async fn handle_download(
     let mut text = format!(
         "✅ <b>{}</b> 下载完成\n\
         Entry ID: <code>{}</code>\n\
-        新下载: <code>{}</code>\n\
-        已跳过: <code>{}</code>\n\
-        失败: <code>{}</code>\n\
+        新下载: <code>{}</code> · 已跳过: <code>{}</code> · 失败: <code>{}</code>\n\
         路径: <code>{}</code>",
         html_escape(&display_entry_title(&entry)),
         entry.id,
@@ -312,20 +602,22 @@ async fn handle_download(
     if !failures.is_empty() {
         let preview = failures
             .iter()
-            .take(5)
-            .map(|failure| format!("  • {}", html_escape(failure)))
+            .take(8)
+            .map(|failure| format!("• {}", html_escape(failure)))
             .collect::<Vec<_>>()
             .join("\n");
-        text.push_str("\n\n失败明细:\n");
+        text.push_str("\n\n<blockquote expandable><b>失败明细</b>\n");
         text.push_str(&preview);
-        if failures.len() > 5 {
-            text.push_str("\n  • ...");
+        if failures.len() > 8 {
+            text.push_str("\n• ...");
         }
+        text.push_str("</blockquote>");
     }
 
-    bot.send_message(chat_id, text)
+    let _ = bot
+        .edit_message_text(chat_id, progress_msg.id, text)
         .parse_mode(ParseMode::Html)
-        .await?;
+        .await;
 
     Ok(())
 }
@@ -343,6 +635,8 @@ async fn handle_subscribe(
             return Ok(());
         }
     };
+
+    let _ = bot.send_chat_action(chat_id, ChatAction::Typing).await;
 
     let entry = if let Some(entry_id) = parsed.entry_id {
         match state.jimaku.get_entry_by_id(entry_id).await {
@@ -368,7 +662,6 @@ async fn handle_subscribe(
                 return Ok(());
             }
             Ok(entries) if entries.len() > 1 => {
-                // 多结果：暂存候选项，用按钮让用户选择
                 const MAX_CANDIDATES: usize = 8;
                 let token = new_search_token();
                 let candidates: Vec<_> = entries.into_iter().take(MAX_CANDIDATES).collect();
@@ -417,23 +710,15 @@ async fn handle_subscribe(
         .await
     {
         Ok(_) => {
-            let rules = if parsed.release_keywords.is_empty() {
-                "无".to_string()
-            } else {
-                html_escape(&parsed.release_keywords.join("|"))
-            };
-
-            bot.send_message(
-                chat_id,
-                format!(
-                    "✅ 已订阅: <b>{}</b>\nEntry ID: <code>{}</code>\n规则: <code>{}</code>",
-                    html_escape(&display_entry_title(&entry)),
-                    entry.id,
-                    rules
-                ),
-            )
-            .parse_mode(ParseMode::Html)
-            .await?;
+            if let Ok(Some(sub)) = state.db.get_subscription(entry.id).await {
+                bot.send_message(
+                    chat_id,
+                    format!("✅ 已订阅\n\n{}", crate::bot::text::subscription_card(&sub)),
+                )
+                .parse_mode(ParseMode::Html)
+                .reply_markup(crate::bot::keyboards::subscription_panel(&sub))
+                .await?;
+            }
         }
         Err(e) => {
             bot.send_message(chat_id, format!("❌ 添加订阅失败: {}", e))
@@ -457,7 +742,6 @@ async fn handle_unsubscribe(
         return Ok(());
     }
 
-    // 1) 按数字 entry_id 精确退订
     if let Ok(entry_id) = query.parse::<i64>() {
         let existing = state.db.get_subscription(entry_id).await.ok().flatten();
         match state.db.remove_subscription(entry_id).await {
@@ -483,7 +767,6 @@ async fn handle_unsubscribe(
         return Ok(());
     }
 
-    // 2) 按标题在本地已订阅列表中匹配（精确优先，其次唯一子串匹配，多命中时列出防误删）
     let subs = match state.db.list_subscriptions().await {
         Ok(subs) => subs,
         Err(e) => {
@@ -495,7 +778,6 @@ async fn handle_unsubscribe(
 
     let mut matched = match_local_subscriptions(&subs, query);
 
-    // 3) 本地未命中时（如用日文原名搜英文标题订阅），搜索 Jimaku 并与本地已订阅集合求交集
     if matched.is_empty() && !subs.is_empty() {
         match state.jimaku.search_entries_by_query(query).await {
             Ok(entries) => {
@@ -660,7 +942,7 @@ fn parse_release_keywords(rule: &str) -> Vec<String> {
         .collect()
 }
 
-fn trigger_streaming_worker(state: &AppState) {
+pub fn trigger_streaming_worker(state: &AppState, watch_id: Option<i64>) {
     let url = state.config.ingest.worker_trigger_url.trim().to_string();
     let token = state.config.ingest.token.trim().to_string();
     if url.is_empty() {
@@ -675,6 +957,9 @@ fn trigger_streaming_worker(state: &AppState) {
         if !token.is_empty() {
             req = req.header("Authorization", format!("Bearer {}", token));
         }
+        if let Some(id) = watch_id {
+            req = req.json(&serde_json::json!({ "watch_id": id }));
+        }
         if let Err(e) = req.send().await {
             warn!("Failed to trigger streaming-worker at {}: {}", url, e);
         }
@@ -682,19 +967,19 @@ fn trigger_streaming_worker(state: &AppState) {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct ParsedWatchArgs {
-    platform: &'static str,
-    series_id: String,
-    source_url: String,
-    title_ja: Option<String>,
-    anilist_id: Option<i32>,
+pub struct ParsedWatchArgs {
+    pub platform: &'static str,
+    pub series_id: String,
+    pub source_url: String,
+    pub title_ja: Option<String>,
+    pub anilist_id: Option<i32>,
 }
 
-fn parse_watch_args(raw: &str) -> std::result::Result<ParsedWatchArgs, &'static str> {
+pub fn parse_watch_args(raw: &str) -> std::result::Result<ParsedWatchArgs, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(
-            "用法:\n/watch https://www.netflix.com/title/81234567 [番名]\n/watch https://www.amazon.co.jp/gp/video/detail/B0XXXXXXXX [番名]\n/watch nf 81234567 [番名] [-a 154587]\n/watch amzn B0XXXXXXXX [番名] [-a 154587]",
+            "用法:\n/watch https://www.netflix.com/title/81234567 [番名]\n/watch https://www.amazon.co.jp/gp/video/detail/B0XXXXXXXX [番名]\n/watch https://abema.tv/video/title/26-214 [番名]\n/watch nf 81234567 [番名] [-a 154587]\n/watch amzn B0XXXXXXXX [番名]\n/watch abema 26-214 [番名]",
         );
     }
 
@@ -703,47 +988,57 @@ fn parse_watch_args(raw: &str) -> std::result::Result<ParsedWatchArgs, &'static 
         return Err("参数不能为空");
     }
 
-    let (idx, platform, series_id, source_url) =
-        if tokens[0].starts_with("http://") || tokens[0].starts_with("https://") {
-            let (p, sid, url) = parse_streaming_url(tokens[0])?;
-            (1usize, p, sid, url)
-        } else {
-            let plat_raw = tokens[0].to_ascii_lowercase();
-            let platform = match plat_raw.as_str() {
-                "nf" | "netflix" => "netflix",
-                "amzn" | "amazon" | "prime" | "pv" => "amazon",
-                _ => return Err("请提供 Netflix/Amazon 链接，或以 nf / amzn 开头"),
-            };
-            if tokens.len() < 2 {
-                return Err("缺少剧集 ID 或链接");
-            }
-            let (p, sid, url) =
-                if tokens[1].starts_with("http://") || tokens[1].starts_with("https://") {
-                    let (p, sid, url) = parse_streaming_url(tokens[1])?;
-                    if p != platform {
-                        return Err("链接域名与指定平台不一致");
-                    }
-                    (p, sid, url)
-                } else if platform == "netflix" {
-                    let id = tokens[1].trim();
-                    if !id.chars().all(|c| c.is_ascii_digit()) {
-                        return Err("Netflix 剧集 ID 必须为纯数字");
-                    }
-                    (
-                        "netflix",
-                        id.to_string(),
-                        format!("https://www.netflix.com/title/{}", id),
-                    )
-                } else {
-                    let asin = tokens[1].trim();
-                    (
-                        "amazon",
-                        asin.to_string(),
-                        format!("https://www.amazon.co.jp/gp/video/detail/{}", asin),
-                    )
-                };
-            (2usize, p, sid, url)
+    let (idx, platform, series_id, source_url) = if tokens[0].starts_with("http://")
+        || tokens[0].starts_with("https://")
+    {
+        let (p, sid, url) = parse_streaming_url(tokens[0])?;
+        (1usize, p, sid, url)
+    } else {
+        let plat_raw = tokens[0].to_ascii_lowercase();
+        let platform = match plat_raw.as_str() {
+            "nf" | "netflix" => "netflix",
+            "amzn" | "amazon" | "prime" | "pv" => "amazon",
+            "abema" | "abm" => "abema",
+            _ => return Err("请提供 Netflix / Amazon / ABEMA 链接，或以 nf / amzn / abema 开头"),
         };
+        if tokens.len() < 2 {
+            return Err("缺少剧集 ID 或链接");
+        }
+        let (p, sid, url) = if tokens[1].starts_with("http://") || tokens[1].starts_with("https://")
+        {
+            let (p, sid, url) = parse_streaming_url(tokens[1])?;
+            if p != platform {
+                return Err("链接域名与指定平台不一致");
+            }
+            (p, sid, url)
+        } else if platform == "netflix" {
+            let id = tokens[1].trim();
+            if !id.chars().all(|c| c.is_ascii_digit()) {
+                return Err("Netflix 剧集 ID 必须为纯数字");
+            }
+            (
+                "netflix",
+                id.to_string(),
+                format!("https://www.netflix.com/title/{}", id),
+            )
+        } else if platform == "amazon" {
+            let asin = tokens[1].trim();
+            (
+                "amazon",
+                asin.to_string(),
+                format!("https://www.amazon.co.jp/gp/video/detail/{}", asin),
+            )
+        } else {
+            let id = tokens[1].trim();
+            let url = if id.contains("_s") && id.contains("_p") {
+                format!("https://abema.tv/video/episode/{}", id)
+            } else {
+                format!("https://abema.tv/video/title/{}", id)
+            };
+            ("abema", id.to_string(), url)
+        };
+        (2usize, p, sid, url)
+    };
 
     let mut title_parts: Vec<&str> = Vec::new();
     let mut anilist_id: Option<i32> = None;
@@ -773,14 +1068,13 @@ fn parse_watch_args(raw: &str) -> std::result::Result<ParsedWatchArgs, &'static 
     })
 }
 
-fn parse_streaming_url(
+pub fn parse_streaming_url(
     raw_url: &str,
 ) -> std::result::Result<(&'static str, String, String), &'static str> {
     let url = reqwest::Url::parse(raw_url).map_err(|_| "链接格式无效")?;
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
 
     if host == "netflix.com" || host.ends_with(".netflix.com") {
-        // 支持 /title/<id>、/watch/<id>、?jbv=<id>
         let from_query = url
             .query_pairs()
             .find(|(k, _)| k == "jbv")
@@ -837,7 +1131,25 @@ fn parse_streaming_url(
         return Ok(("amazon", asin, canonical_url));
     }
 
-    Err("仅支持 netflix.com、amazon.co.jp 或 primevideo.com 链接")
+    if host == "abema.tv" || host.ends_with(".abema.tv") {
+        let segs: Vec<&str> = url
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        if let Some((kind, id)) = segs.windows(2).find_map(|w| {
+            if matches!(w[0], "title" | "episode") && !w[1].is_empty() {
+                Some((w[0], w[1].to_string()))
+            } else {
+                None
+            }
+        }) {
+            let canonical_url = format!("https://abema.tv/video/{}/{}", kind, id);
+            return Ok(("abema", id, canonical_url));
+        }
+        return Err("无法从 ABEMA 链接中提取 /video/title/<id> 或 /video/episode/<id>");
+    }
+
+    Err("仅支持 netflix.com、amazon.co.jp、primevideo.com 或 abema.tv 链接")
 }
 
 async fn handle_watch(
@@ -868,28 +1180,23 @@ async fn handle_watch(
         .await
     {
         Ok(watch) => {
-            trigger_streaming_worker(state);
-            let title_line = watch
-                .title_ja
-                .as_deref()
-                .map(|t| format!("\n📺 番名: <b>{}</b>", html_escape(t)))
-                .unwrap_or_else(|| "\n📺 番名: <i>首次扫描自动识别</i>".to_string());
+            trigger_streaming_worker(state, Some(watch.id));
+            let ingested = state
+                .db
+                .list_ingested_episodes(&watch.platform, &watch.series_id)
+                .await
+                .map(|v| v.len())
+                .unwrap_or(0);
             bot.send_message(
                 chat_id,
                 format!(
-                    "✅ 已添加流媒体日字追更 (#<code>{}</code>)\n\
-                    🎬 平台: <code>{}</code>\n\
-                    🆔 ID: <code>{}</code>{}\n\
-                    🔗 <a href=\"{}\">详情页</a>\n\
-                    ⏳ 已通知 Worker 开始检查",
-                    watch.id,
-                    watch.platform,
-                    html_escape(&watch.series_id),
-                    title_line,
-                    crate::bot::text::html_attr_escape(&watch.source_url),
+                    "✅ <b>已添加流媒体日字追更并触发抓取</b>\n\n{}",
+                    build_watch_detail_card(&watch, ingested)
                 ),
             )
             .parse_mode(ParseMode::Html)
+            .link_preview_options(no_link_preview())
+            .reply_markup(crate::bot::keyboards::watch_detail_keyboard(&watch))
             .await?;
         }
         Err(e) => {
@@ -902,41 +1209,12 @@ async fn handle_watch(
 
 async fn handle_list_watches(bot: &Bot, chat_id: ChatId, state: &AppState) -> ResponseResult<()> {
     match state.db.list_streaming_watches(false).await {
-        Ok(watches) if watches.is_empty() => {
-            bot.send_message(
-                chat_id,
-                "📭 当前没有 Netflix / Amazon 追更任务\n使用 /watch <链接> 添加",
-            )
-            .await?;
-        }
         Ok(watches) => {
-            let mut lines = Vec::with_capacity(watches.len());
-            for w in watches {
-                let title = w
-                    .title_ja
-                    .as_deref()
-                    .or(w.title_en.as_deref())
-                    .unwrap_or("待首次识别");
-                let status = match w.last_error.as_deref() {
-                    Some(err) => format!("⚠️ {}", html_escape(err)),
-                    None if w.last_checked_at.is_some() => "✅ 正常".to_string(),
-                    None => "⏳ 待首检".to_string(),
-                };
-                lines.push(format!(
-                    "• #<code>{}</code> [<code>{}</code>] <b>{}</b> (<code>{}</code>) — {}",
-                    w.id,
-                    w.platform,
-                    html_escape(title),
-                    html_escape(&w.series_id),
-                    status
-                ));
-            }
-            bot.send_message(
-                chat_id,
-                format!("🎞 <b>流媒体日字追更列表</b>\n\n{}", lines.join("\n")),
-            )
-            .parse_mode(ParseMode::Html)
-            .await?;
+            bot.send_message(chat_id, build_watches_list_text(&watches, 0))
+                .parse_mode(ParseMode::Html)
+                .link_preview_options(no_link_preview())
+                .reply_markup(watches_list_keyboard(&watches, 0))
+                .await?;
         }
         Err(e) => {
             bot.send_message(chat_id, format!("❌ 查询追更列表失败: {}", e))
@@ -1017,10 +1295,33 @@ mod tests {
             "https://www.amazon.co.jp/gp/video/detail/B0DJ123456"
         );
 
+        let abema_title =
+            parse_watch_args("https://abema.tv/video/title/26-214 薬屋のひとりごと").unwrap();
+        assert_eq!(abema_title.platform, "abema");
+        assert_eq!(abema_title.series_id, "26-214");
+        assert_eq!(
+            abema_title.source_url,
+            "https://abema.tv/video/title/26-214"
+        );
+        assert_eq!(abema_title.title_ja.as_deref(), Some("薬屋のひとりごと"));
+
+        let abema_ep = parse_watch_args("https://abema.tv/video/episode/26-214_s1_p1").unwrap();
+        assert_eq!(abema_ep.platform, "abema");
+        assert_eq!(abema_ep.series_id, "26-214_s1_p1");
+        assert_eq!(
+            abema_ep.source_url,
+            "https://abema.tv/video/episode/26-214_s1_p1"
+        );
+
+        let short_abm = parse_watch_args("abema 26-214").unwrap();
+        assert_eq!(short_abm.platform, "abema");
+        assert_eq!(short_abm.source_url, "https://abema.tv/video/title/26-214");
+
         let short = parse_watch_args("nf 80100172").unwrap();
         assert_eq!(short.platform, "netflix");
         assert_eq!(short.series_id, "80100172");
     }
+
     #[test]
     fn parses_entry_subscription() {
         let parsed = parse_sub_args("11824").unwrap();
@@ -1055,12 +1356,10 @@ mod tests {
             send_file: false,
         };
         let subs = vec![mk(1, "Slime"), mk(2, "Slime Season 2")];
-        // 精确命中第 1 部，不会把第 2 部也算作歧义
         let exact = match_local_subscriptions(&subs, "slime");
         assert_eq!(exact.len(), 1);
         assert_eq!(exact[0].entry_id, 1);
 
-        // 仅子串命中多部时全部返回，由上层提示精确 ID 防误删
         let subs2 = vec![mk(1, "Slime Season 1"), mk(2, "Slime Season 2")];
         let partial = match_local_subscriptions(&subs2, "slime");
         assert_eq!(partial.len(), 2);

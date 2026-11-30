@@ -30,13 +30,21 @@ services:
       - INGEST_BIND=${INGEST_BIND:-0.0.0.0:8080}
       - INGEST_TOKEN=${INGEST_TOKEN:-}
       - WORKER_TRIGGER_URL=${WORKER_TRIGGER_URL:-http://streaming-worker:8090/trigger}
+      # 内嵌管理后台 WebUI（密码留空时自动复用 INGEST_TOKEN）
+      - WEBUI_ENABLED=${WEBUI_ENABLED:-true}
+      - WEBUI_PASSWORD=${WEBUI_PASSWORD:-}
+      - WEBUI_URL=${WEBUI_URL:-}
+      - COOKIES_FILE=/app/worker-profile/cookies.txt
       #- SCHEDULER_INTERVAL_SECONDS=300
       #- SUBSCRIPTION_ANILIST_IDS=16498,1535
       #- SUBSCRIPTION_NAME_KEYWORDS=Attack on Titan,Shingeki
+    ports:
+      - "${WEBUI_PORT:-8088}:8080"
     volumes:
       - ./data:/app/data
       - ./downloads:/app/downloads
       - ./logs:/app/logs
+      - ./worker-profile:/app/worker-profile
     healthcheck:
       # 心跳文件在启动与每轮检查/推送期间刷新；默认 30 分钟内无心跳视为异常
       test: ["CMD-SHELL", "test -f /tmp/jimaku_heartbeat && test $$(( $$(date +%s) - $$(stat -c %Y /tmp/jimaku_heartbeat) )) -lt ${HEALTHCHECK_MAX_AGE:-1800}"]
@@ -55,7 +63,7 @@ services:
       - PROXY_JP_FILTER=${PROXY_JP_FILTER:-日本|JP|Tokyo|Osaka|東京|大阪}
       - PROXY_PORT=7890
 
-  # Netflix / Amazon 日字自动抓取 Worker（复用 CookieCloud + 走 proxy 日本节点）
+  # Netflix / Amazon / ABEMA 日字自动抓取 Worker（读取手动维护 cookies.txt + 走 proxy 日本节点）
   streaming-worker:
     image: ghcr.io/4nest/jimaku_sub_worker:latest
     build: ./streaming-worker
@@ -74,9 +82,8 @@ services:
       - STREAMING_PROXY=${STREAMING_PROXY:-http://proxy:7890}
       - NETFLIX_PROXY=${NETFLIX_PROXY:-}
       - AMAZON_PROXY=${AMAZON_PROXY:-}
-      - COOKIECLOUD_SERVER=${COOKIECLOUD_SERVER:-}
-      - COOKIECLOUD_UUID=${COOKIECLOUD_UUID:-}
-      - COOKIECLOUD_PASSWORD=${COOKIECLOUD_PASSWORD:-}
+      - ABEMA_PROXY=${ABEMA_PROXY:-}
+      - COOKIES_FILE=/app/profile/cookies.txt
     volumes:
       - ./worker-profile:/app/profile
     healthcheck:

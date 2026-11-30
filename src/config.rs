@@ -24,6 +24,8 @@ pub struct Config {
     pub goindex: GoIndexConfig,
     #[serde(default)]
     pub ingest: IngestConfig,
+    #[serde(default)]
+    pub webui: WebUiConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -189,6 +191,52 @@ fn default_ingest_bind() -> String {
     "0.0.0.0:8080".to_string()
 }
 
+/// WebUI 管理后台配置（复用 ingest HTTP 端口）
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WebUiConfig {
+    #[serde(default = "default_webui_enabled")]
+    pub enabled: bool,
+    /// 管理后台登录密码；留空时自动复用 INGEST_TOKEN
+    #[serde(default)]
+    pub password: String,
+    /// 可选：管理后台公网访问地址（用于 Telegram Bot /webui 与菜单按钮直跳）
+    #[serde(default)]
+    pub public_url: String,
+    /// 手动维护的 Netscape cookies.txt 共享文件路径
+    #[serde(default = "default_cookies_file")]
+    pub cookies_file: String,
+}
+
+impl Default for WebUiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_webui_enabled(),
+            password: String::new(),
+            public_url: String::new(),
+            cookies_file: default_cookies_file(),
+        }
+    }
+}
+
+impl WebUiConfig {
+    pub fn effective_password<'a>(&'a self, ingest_token: &'a str) -> &'a str {
+        let p = self.password.trim();
+        if !p.is_empty() {
+            p
+        } else {
+            ingest_token.trim()
+        }
+    }
+}
+
+fn default_webui_enabled() -> bool {
+    true
+}
+
+fn default_cookies_file() -> String {
+    "/app/worker-profile/cookies.txt".to_string()
+}
+
 fn default_database_url() -> String {
     "sqlite://data/jimaku_subscriber.db".to_string()
 }
@@ -307,6 +355,18 @@ impl Config {
         }
         if let Some(v) = non_empty("WORKER_TRIGGER_URL") {
             self.ingest.worker_trigger_url = v;
+        }
+        if let Some(v) = non_empty("WEBUI_ENABLED") {
+            self.webui.enabled = parse_bool_env("WEBUI_ENABLED", &v)?;
+        }
+        if let Some(v) = non_empty("WEBUI_PASSWORD") {
+            self.webui.password = v;
+        }
+        if let Some(v) = non_empty("WEBUI_URL") {
+            self.webui.public_url = v;
+        }
+        if let Some(v) = non_empty("COOKIES_FILE") {
+            self.webui.cookies_file = v;
         }
         if let Some(v) = non_empty("SUBSCRIPTION_ANILIST_IDS") {
             self.subscription.anilist_ids = v

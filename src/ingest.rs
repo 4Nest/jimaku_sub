@@ -21,20 +21,25 @@ use crate::{
     config::Config,
     database::{Database, StreamingWatch},
     downloader::Downloader,
-    scheduler::MAX_DOCUMENT_SIZE,
+    jimaku::JimakuClient,
+    scheduler::{Scheduler, MAX_DOCUMENT_SIZE},
     telegram::{ChannelNotifier, DocumentSource, SubtitleSource, TelegramNotifier},
 };
 
 pub const STREAMING_NETFLIX_ENTRY_ID: i64 = -2;
 pub const STREAMING_AMAZON_ENTRY_ID: i64 = -3;
+pub const STREAMING_ABEMA_ENTRY_ID: i64 = -4;
 
 #[derive(Clone)]
 pub struct IngestState {
     pub config: Config,
     pub db: Arc<Database>,
+    pub jimaku: Arc<JimakuClient>,
+    pub scheduler: Arc<Scheduler>,
     pub downloader: Arc<Downloader>,
     pub notifier: TelegramNotifier,
     pub channel: Option<ChannelNotifier>,
+    pub cancel: CancellationToken,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,12 +86,18 @@ struct AlertPayload {
 }
 
 pub fn build_router(state: IngestState) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/api/watches", get(list_watches))
         .route("/api/watches/:id/status", post(update_watch_status))
         .route("/api/ingest", post(ingest_subtitle))
-        .route("/api/alert", post(send_alert))
+        .route("/api/alert", post(send_alert));
+
+    if state.config.webui.enabled {
+        router = router.merge(crate::web::webui_routes());
+    }
+
+    router
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
 }
@@ -186,6 +197,7 @@ async fn ingest_subtitle(
     let entry_id = match platform.as_str() {
         "netflix" => STREAMING_NETFLIX_ENTRY_ID,
         "amazon" => STREAMING_AMAZON_ENTRY_ID,
+        "abema" => STREAMING_ABEMA_ENTRY_ID,
         _ => {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -255,6 +267,9 @@ async fn ingest_subtitle(
     if let Some(ref channel) = state.channel {
         let source = match platform.as_str() {
             "netflix" => SubtitleSource::Netflix {
+                title_url: &payload.source_url,
+            },
+            "abema" => SubtitleSource::Abema {
                 title_url: &payload.source_url,
             },
             _ => SubtitleSource::Amazon {

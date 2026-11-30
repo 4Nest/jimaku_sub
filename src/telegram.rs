@@ -16,6 +16,7 @@ pub enum SubtitleSource<'a> {
     GoIndex { site_url: &'a str },
     Netflix { title_url: &'a str },
     Amazon { title_url: &'a str },
+    Abema { title_url: &'a str },
 }
 
 /// 一条新字幕通知所需的全部信息

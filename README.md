@@ -35,18 +35,28 @@
 
 | 命令 | 说明 |
 |------|------|
-| `/help` | 显示帮助信息 |
-| `/status` | 查看服务状态、已通知数量、上次检查时间 |
-| `/checknow` | 立即触发一次检查 |
-| `/download <entry_id>` | 下载指定 Jimaku Entry 的全部字幕，跳过已下载文件 |
-| `/sub <entry_id>` | 按 Jimaku Entry ID 添加订阅 |
-| `/sub <作品名>` | 搜索 Jimaku，多个结果时用按钮点选订阅 |
-| `/sub <作品名> -r NF\|Netflix\|ATX` | 只通知文件名匹配这些关键词的字幕 |
-| `/unsub <作品名\|entry_id>` | 取消订阅 |
-| `/listsubs` | 列出当前动态订阅（每个订阅带管理按钮面板） |
-| `/watch <Netflix\|Amazon链接> [番名] [-a anilist_id]` | 添加 Netflix / Amazon 日字自动追更 |
-| `/watches` | 列出当前流媒体日字追更任务及状态 |
+| `/start` / `/menu` | 打开私聊交互主控台（单消息原地导航总览、追更、订阅与 WebUI 入口） |
+| `/status` | 查看服务状态、各字幕来源统计与上次检查时间 |
+| `/checknow` | 立即触发全量检查（Jimaku + GoIndex + 流媒体 Worker） |
+| `/watch <Netflix\|Amazon\|ABEMA链接> [番名] [-a anilist_id]` | 添加流媒体日字自动追更（也可直接把链接粘贴发给 Bot 一键添加） |
+| `/watches` | 分页管理流媒体追更任务（立即抓取、暂停/恢复、删除） |
 | `/unwatch <编号\|剧集ID>` | 取消流媒体追更 |
+| `/sub <entry_id\|作品名> [-r NF\|Netflix\|ATX]` | 搜索并订阅 Jimaku 番剧（可选文件名关键词过滤） |
+| `/unsub <作品名\|entry_id>` | 取消订阅 |
+| `/listsubs` | 分页管理当前 Jimaku 动态订阅（静音、自动下载、发文件、退订） |
+| `/download <entry_id>` | 下载指定 Jimaku Entry 的全部字幕，跳过已下载文件 |
+| `/webui` | 获取内嵌管理后台 WebUI 入口 |
+| `/help` | 显示帮助信息与折叠命令示例 |
+
+## 管理后台 WebUI 与手动 Cookie 维护
+
+主服务内嵌管理后台 WebUI（默认映射宿主机 `8088` 端口，登录密码读取 `WEBUI_PASSWORD`，留空则复用 `INGEST_TOKEN`）：
+- **总览与立即检查**：查看各字幕来源统计、Worker 在线与暂停状态、一键全量检查
+- **流媒体追更**：可视化添加、启停、改名、删除与单条触发抓取（支持 Netflix / Amazon Prime / ABEMA）
+- **Jimaku 订阅**：站内搜索番剧、一键订阅与修改关键词/静音/自动下载策略
+- **字幕订阅源**：热切换 Jimaku / GoIndex 开关与 GoIndex 站点 URL/密码，支持连通测试
+- **手动 Cookie 维护**：支持上传或粘贴 Netscape `cookies.txt`（或单平台浏览器 `Cookie:` 请求头），自动过滤无关域名、按平台合并保存并立即通知 Worker 恢复抓取
+- **推送记录**：按来源与文件名检索频道历史推送
 
 ## 按钮交互
 
