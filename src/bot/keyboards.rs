@@ -21,6 +21,7 @@
 //! - `stog:jimaku|goindex`     原地切换字幕订阅源开关
 //! - `wtog:<id>`               切换流媒体追更启停
 //! - `wtrig:<id>`              立即抓取指定流媒体追更
+//! - `wint:<id>`               循环切换单条流媒体追更检查周期
 //! - `wdel:<id>`               请求删除追更（二次确认）
 //! - `wdely:<id>`              确认删除追更
 //! - `wadd:<token>`            快捷链接识别卡片：一键加入追更
@@ -56,6 +57,7 @@ pub enum CallbackAction {
     ToggleSource(String),
     WatchToggle(i64),
     WatchTrigger(i64),
+    WatchCycleInterval(i64),
     WatchDeleteAsk(i64),
     WatchDeleteConfirm(i64),
     QuickWatchAdd(String),
@@ -101,6 +103,7 @@ pub fn parse_callback(data: &str) -> Option<CallbackAction> {
         }
         "wtog" => arg.parse().ok().map(CallbackAction::WatchToggle),
         "wtrig" => arg.parse().ok().map(CallbackAction::WatchTrigger),
+        "wint" => arg.parse().ok().map(CallbackAction::WatchCycleInterval),
         "wdel" => arg.parse().ok().map(CallbackAction::WatchDeleteAsk),
         "wdely" => arg.parse().ok().map(CallbackAction::WatchDeleteConfirm),
         "wadd" if !arg.is_empty() => Some(CallbackAction::QuickWatchAdd(arg.to_string())),
@@ -109,17 +112,45 @@ pub fn parse_callback(data: &str) -> Option<CallbackAction> {
     }
 }
 
-/// 主控台内置彩色胶囊按钮区
+/// 格式化周期为紧凑人类可读文本（如 5m / 20m / 1h / 24h）
+pub fn format_interval_short(sec: i64) -> String {
+    if sec % 86400 == 0 {
+        format!("{}d", sec / 86400)
+    } else if sec % 3600 == 0 {
+        format!("{}h", sec / 3600)
+    } else if sec % 60 == 0 {
+        format!("{}m", sec / 60)
+    } else {
+        format!("{}s", sec)
+    }
+}
+
+/// 格式化周期为中文可读文本（如 10 分钟 / 1 小时）
+pub fn format_interval_cn(sec: i64) -> String {
+    if sec % 86400 == 0 {
+        format!("{} 天", sec / 86400)
+    } else if sec % 3600 == 0 {
+        format!("{} 小时", sec / 3600)
+    } else if sec % 60 == 0 {
+        format!("{} 分钟", sec / 60)
+    } else {
+        format!("{} 秒", sec)
+    }
+}
+
+/// 主控台内置彩色胶囊按钮区（严格 2 列对齐，克制配色）
 pub fn home_buttons_html(webui_url: Option<&str>, webui_pwd: &str) -> String {
     let mut rows = vec![
         tg_btn_row(&[
-            tg_btn_cb("立即全量检查", "nav:check", BtnStyle::Primary),
+            tg_btn_cb("立即检查", "nav:check", BtnStyle::Primary),
             tg_btn_cb("服务状态", "nav:status", BtnStyle::Default),
-            tg_btn_cb("订阅源 & Cookie", "nav:sources", BtnStyle::Default),
         ]),
         tg_btn_row(&[
             tg_btn_cb("流媒体追更", "nav:watches:0", BtnStyle::Default),
             tg_btn_cb("Jimaku 订阅", "nav:subs:0", BtnStyle::Default),
+        ]),
+        tg_btn_row(&[
+            tg_btn_cb("订阅源与 Cookie", "nav:sources", BtnStyle::Default),
             tg_btn_cb("命令速查", "nav:help", BtnStyle::Default),
         ]),
     ];
@@ -129,11 +160,7 @@ pub fn home_buttons_html(webui_url: Option<&str>, webui_pwd: &str) -> String {
         web_row.push(tg_btn_url("管理后台 WebUI", url, BtnStyle::Success));
     }
     if !webui_pwd.trim().is_empty() {
-        web_row.push(tg_btn_copy(
-            "复制后台密码",
-            webui_pwd.trim(),
-            BtnStyle::Default,
-        ));
+        web_row.push(tg_btn_copy("复制密码", webui_pwd.trim(), BtnStyle::Default));
     }
     if !web_row.is_empty() {
         rows.push(tg_btn_row(&web_row));
@@ -143,19 +170,16 @@ pub fn home_buttons_html(webui_url: Option<&str>, webui_pwd: &str) -> String {
 
 /// 服务状态页内置按钮区
 pub fn status_buttons_html(webui_url: Option<&str>) -> String {
-    let mut r1 = vec![
-        tg_btn_cb("刷新状态", "nav:status", BtnStyle::Primary),
-        tg_btn_cb("立即检查", "nav:check", BtnStyle::Success),
-        tg_btn_cb("订阅源", "nav:sources", BtnStyle::Default),
-    ];
-    let mut r2 = vec![tg_btn_cb("返回主控台", "nav:home", BtnStyle::Default)];
+    let r1 = tg_btn_row(&[
+        tg_btn_cb("立即检查", "nav:check", BtnStyle::Primary),
+        tg_btn_cb("刷新状态", "nav:status", BtnStyle::Default),
+    ]);
+    let mut r2 = vec![tg_btn_cb("订阅源", "nav:sources", BtnStyle::Default)];
     if let Some(url) = webui_url.map(str::trim).filter(|s| !s.is_empty()) {
-        r2.insert(0, tg_btn_url("打开 WebUI", url, BtnStyle::Default));
+        r2.push(tg_btn_url("管理后台", url, BtnStyle::Default));
     }
-    if r1.len() > 3 {
-        r1.truncate(3);
-    }
-    format!("{}\n{}", tg_btn_row(&r1), tg_btn_row(&r2))
+    r2.push(tg_btn_cb("主控台", "nav:home", BtnStyle::Default));
+    format!("{}\n{}", r1, tg_btn_row(&r2))
 }
 
 /// 字幕订阅源与 Cookie 速览页内置按钮区
@@ -166,9 +190,9 @@ pub fn sources_buttons_html(
 ) -> String {
     let jm_btn = tg_btn_cb(
         if jimaku_enabled {
-            "Jimaku: 已开启"
+            "Jimaku · 开启"
         } else {
-            "Jimaku: 已关闭"
+            "Jimaku · 关闭"
         },
         "stog:jimaku",
         if jimaku_enabled {
@@ -179,9 +203,9 @@ pub fn sources_buttons_html(
     );
     let gi_btn = tg_btn_cb(
         if goindex_enabled {
-            "GoIndex: 已开启"
+            "GoIndex · 开启"
         } else {
-            "GoIndex: 已关闭"
+            "GoIndex · 关闭"
         },
         "stog:goindex",
         if goindex_enabled {
@@ -190,10 +214,11 @@ pub fn sources_buttons_html(
             BtnStyle::Default
         },
     );
-    let mut row2 = vec![tg_btn_cb("刷新", "nav:sources", BtnStyle::Default)];
+    let mut row2 = Vec::new();
     if let Some(url) = webui_url.map(str::trim).filter(|s| !s.is_empty()) {
-        row2.push(tg_btn_url("去 WebUI 维护 Cookie", url, BtnStyle::Primary));
+        row2.push(tg_btn_url("维护 Cookie", url, BtnStyle::Primary));
     }
+    row2.push(tg_btn_cb("刷新", "nav:sources", BtnStyle::Default));
     row2.push(tg_btn_cb("主控台", "nav:home", BtnStyle::Default));
     format!("{}\n{}", tg_btn_row(&[jm_btn, gi_btn]), tg_btn_row(&row2))
 }
@@ -202,17 +227,20 @@ pub fn sources_buttons_html(
 pub fn webui_buttons_html(webui_url: Option<&str>, webui_pwd: &str) -> String {
     let mut row1 = Vec::new();
     if let Some(url) = webui_url.map(str::trim).filter(|s| !s.is_empty()) {
-        row1.push(tg_btn_url("打开管理后台", url, BtnStyle::Primary));
-        row1.push(tg_btn_copy("复制地址", url, BtnStyle::Default));
+        row1.push(tg_btn_url("打开后台", url, BtnStyle::Primary));
     }
     if !webui_pwd.trim().is_empty() {
         row1.push(tg_btn_copy("复制密码", webui_pwd.trim(), BtnStyle::Success));
     }
-    let row2 = tg_btn_row(&[tg_btn_cb("返回主控台", "nav:home", BtnStyle::Default)]);
+    let mut row2 = Vec::new();
+    if let Some(url) = webui_url.map(str::trim).filter(|s| !s.is_empty()) {
+        row2.push(tg_btn_copy("复制地址", url, BtnStyle::Default));
+    }
+    row2.push(tg_btn_cb("返回主控台", "nav:home", BtnStyle::Default));
     if row1.is_empty() {
-        row2
+        tg_btn_row(&row2)
     } else {
-        format!("{}\n{}", tg_btn_row(&row1), row2)
+        format!("{}\n{}", tg_btn_row(&row1), tg_btn_row(&row2))
     }
 }
 
@@ -222,14 +250,15 @@ pub fn help_buttons_html(webui_url: Option<&str>) -> String {
         tg_btn_cb("流媒体追更", "nav:watches:0", BtnStyle::Primary),
         tg_btn_cb("Jimaku 订阅", "nav:subs:0", BtnStyle::Default),
     ];
+    let mut r2 = Vec::new();
     if let Some(url) = webui_url.map(str::trim).filter(|s| !s.is_empty()) {
-        r1.push(tg_btn_url("管理后台", url, BtnStyle::Success));
+        r2.push(tg_btn_url("管理后台", url, BtnStyle::Success));
     }
-    format!(
-        "{}\n{}",
-        tg_btn_row(&r1),
-        tg_btn_row(&[tg_btn_cb("返回主控台", "nav:home", BtnStyle::Default)])
-    )
+    r2.push(tg_btn_cb("返回主控台", "nav:home", BtnStyle::Default));
+    if r1.len() > 2 {
+        r1.truncate(2);
+    }
+    format!("{}\n{}", tg_btn_row(&r1), tg_btn_row(&r2))
 }
 
 /// 分页底部导航行（上一页 / 当前页 disabled / 下一页 + 刷新 / 主控台）
@@ -267,7 +296,7 @@ pub fn pager_buttons_html(prefix: &str, page: usize, total_items: usize) -> Stri
     rows.join("\n")
 }
 
-/// 单条流媒体追更详情页内置按钮区
+/// 单条流媒体追更详情页内置按钮区（含单条独立检查周期快捷切换）
 pub fn watch_detail_buttons_html(watch: &StreamingWatch, confirm_delete: bool) -> String {
     if confirm_delete {
         return tg_btn_row(&[
@@ -279,6 +308,10 @@ pub fn watch_detail_buttons_html(watch: &StreamingWatch, confirm_delete: bool) -
             ),
         ]);
     }
+    let interval_label = match watch.check_interval_seconds {
+        Some(sec) => format!("周期 · {}", format_interval_short(sec)),
+        None => "周期 · 跟随全局".to_string(),
+    };
     let toggle = if watch.enabled {
         tg_btn_cb("暂停追更", &format!("wtog:{}", watch.id), BtnStyle::Default)
     } else {
@@ -290,15 +323,21 @@ pub fn watch_detail_buttons_html(watch: &StreamingWatch, confirm_delete: bool) -
             &format!("wtrig:{}", watch.id),
             BtnStyle::Primary,
         ),
-        toggle,
-        tg_btn_url("原站详情", &watch.source_url, BtnStyle::Default),
+        tg_btn_cb(
+            &interval_label,
+            &format!("wint:{}", watch.id),
+            BtnStyle::Default,
+        ),
     ]);
     let row2 = tg_btn_row(&[
-        tg_btn_copy("复制剧集 ID", &watch.series_id, BtnStyle::Default),
+        toggle,
+        tg_btn_url("原站页面", &watch.source_url, BtnStyle::Default),
+    ]);
+    let row3 = tg_btn_row(&[
         tg_btn_cb("删除追更", &format!("wdel:{}", watch.id), BtnStyle::Danger),
         tg_btn_cb("返回列表", "nav:watches:0", BtnStyle::Default),
     ]);
-    format!("{}\n{}", row1, row2)
+    format!("{}\n{}\n{}", row1, row2, row3)
 }
 
 /// 单个 Jimaku 订阅详情页内置按钮区
@@ -323,15 +362,15 @@ pub fn subscription_buttons_html(sub: &Subscription, confirm_unsub: bool) -> Str
         tg_btn_cb("静音", &format!("mute:{}", sub.entry_id), BtnStyle::Default)
     };
     let adl_label = match sub.auto_download {
-        None => "自动下载: 跟随全局",
-        Some(true) => "自动下载: 开",
-        Some(false) => "自动下载: 关",
+        None => "下载 · 全局",
+        Some(true) => "下载 · 开启",
+        Some(false) => "下载 · 关闭",
     };
     let sfl_btn = tg_btn_cb(
         if sub.send_file {
-            "发文件: 开"
+            "发文件 · 开"
         } else {
-            "发文件: 关"
+            "发文件 · 关"
         },
         &format!("sfl:{}", sub.entry_id),
         if sub.send_file {
@@ -350,7 +389,6 @@ pub fn subscription_buttons_html(sub: &Subscription, confirm_unsub: bool) -> Str
         ),
     ]);
     let row2 = tg_btn_row(&[
-        tg_btn_copy("复制 ID", &sub.entry_id.to_string(), BtnStyle::Default),
         tg_btn_cb("退订", &format!("uns:{}", sub.entry_id), BtnStyle::Danger),
         tg_btn_cb("返回列表", "nav:subs:0", BtnStyle::Default),
     ]);
@@ -360,11 +398,7 @@ pub fn subscription_buttons_html(sub: &Subscription, confirm_unsub: bool) -> Str
 /// 私聊直发链接的一键追更内置按钮行
 pub fn quick_watch_buttons_html(token: &str, source_url: &str) -> String {
     tg_btn_row(&[
-        tg_btn_cb(
-            "一键加入追更",
-            &format!("wadd:{}", token),
-            BtnStyle::Success,
-        ),
+        tg_btn_cb("加入追更", &format!("wadd:{}", token), BtnStyle::Success),
         tg_btn_url("原站页面", source_url, BtnStyle::Default),
         tg_btn_cb("忽略", &format!("wcan:{}", token), BtnStyle::Danger),
     ])
@@ -400,21 +434,26 @@ pub fn download_buttons_html(
     direct_url: Option<&str>,
     site_url: Option<&str>,
 ) -> String {
-    let mut btns = vec![
+    let row1 = tg_btn_row(&[
         tg_btn_cb(
             "发送字幕文件",
             &format!("dl:{}", file_id),
             BtnStyle::Primary,
         ),
         tg_btn_copy("复制文件名", file_name, BtnStyle::Default),
-    ];
+    ]);
+    let mut row2 = Vec::new();
     if let Some(u) = direct_url.filter(|s| !s.is_empty()) {
-        btns.push(tg_btn_url("直链下载", u, BtnStyle::Success));
+        row2.push(tg_btn_url("直链下载", u, BtnStyle::Success));
     }
     if let Some(u) = site_url.filter(|s| !s.is_empty()) {
-        btns.push(tg_btn_url("来源页面", u, BtnStyle::Default));
+        row2.push(tg_btn_url("来源页面", u, BtnStyle::Default));
     }
-    tg_btn_row(&btns)
+    if row2.is_empty() {
+        row1
+    } else {
+        format!("{}\n{}", row1, tg_btn_row(&row2))
+    }
 }
 
 pub fn truncate(text: &str, max_chars: usize) -> String {
@@ -428,7 +467,7 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_callback, CallbackAction};
+    use super::{format_interval_short, parse_callback, CallbackAction};
 
     #[test]
     fn parses_download_callback() {
@@ -502,9 +541,16 @@ mod tests {
             Some(CallbackAction::WatchTrigger(3))
         );
         assert_eq!(
+            parse_callback("wint:3"),
+            Some(CallbackAction::WatchCycleInterval(3))
+        );
+        assert_eq!(
             parse_callback("wadd:abcd1234"),
             Some(CallbackAction::QuickWatchAdd("abcd1234".to_string()))
         );
+        assert_eq!(format_interval_short(600), "10m");
+        assert_eq!(format_interval_short(3600), "1h");
+        assert_eq!(format_interval_short(86400), "1d");
     }
 
     #[test]

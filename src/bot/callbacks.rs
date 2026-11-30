@@ -6,9 +6,10 @@ use tracing::{error, info, warn};
 
 use crate::bot::commands::{
     build_help_rich, build_home_rich, build_sources_rich, build_status_rich, build_subs_list_rich,
-    build_watch_detail_rich, build_watches_list_rich, trigger_streaming_worker,
+    build_watch_detail_rich, build_watches_list_rich, notify_worker_recompute,
+    trigger_streaming_worker,
 };
-use crate::bot::keyboards::{parse_callback, CallbackAction};
+use crate::bot::keyboards::{format_interval_cn, parse_callback, CallbackAction};
 use crate::bot::text::{display_entry_title, html_attr_escape, html_escape, subscription_card};
 use crate::bot::{take_quick_watch, AppState};
 use crate::database::Subscription;
@@ -257,6 +258,37 @@ pub async fn handle_callback(
                 .text("⚡ 已通知 Worker 立即抓取")
                 .await?;
         }
+        Some(CallbackAction::WatchCycleInterval(id)) => {
+            match state.db.get_streaming_watch_by_id(id).await {
+                Ok(Some(w)) => {
+                    // 跟随全局 → 10m → 30m → 1h → 6h → 24h → 跟随全局
+                    let next = match w.check_interval_seconds {
+                        None => Some(600),
+                        Some(s) if s < 1800 => Some(1800),
+                        Some(s) if s < 3600 => Some(3600),
+                        Some(s) if s < 21600 => Some(21600),
+                        Some(s) if s < 86400 => Some(86400),
+                        Some(_) => None,
+                    };
+                    let _ = state
+                        .db
+                        .update_streaming_watch_meta(id, None, None, None, None, None, Some(next))
+                        .await;
+                    notify_worker_recompute(&state);
+                    let toast = match next {
+                        Some(sec) => format!("周期已设为每 {}", format_interval_cn(sec)),
+                        None => "周期已恢复跟随全局".to_string(),
+                    };
+                    render_watch_detail(&bot, &query, &state, id, Some(&toast), false).await?;
+                }
+                _ => {
+                    bot.answer_callback_query(&query.id)
+                        .text("⚠️ 追更任务不存在")
+                        .show_alert(true)
+                        .await?;
+                }
+            }
+        }
         Some(CallbackAction::WatchDeleteAsk(id)) => {
             render_watch_detail(&bot, &query, &state, id, None, true).await?;
         }
@@ -328,7 +360,13 @@ async fn render_watch_detail(
                 .await
                 .map(|v| v.len())
                 .unwrap_or(0);
-            let html = build_watch_detail_rich(&watch, ingested, confirm_delete);
+            let default_iv = state
+                .db
+                .get_effective_source_settings(&state.config)
+                .await
+                .map(|s| s.worker_interval_seconds)
+                .unwrap_or(1200);
+            let html = build_watch_detail_rich(&watch, ingested, default_iv, confirm_delete);
             edit_rich(state, query, &html).await;
         }
         Ok(None) => {
@@ -385,6 +423,7 @@ async fn handle_quick_watch_add(
             None,
             draft.anilist_id,
             "ja",
+            draft.check_interval_seconds,
         )
         .await
     {
@@ -399,9 +438,15 @@ async fn handle_quick_watch_add(
                 .await
                 .map(|v| v.len())
                 .unwrap_or(0);
+            let default_iv = state
+                .db
+                .get_effective_source_settings(&state.config)
+                .await
+                .map(|s| s.worker_interval_seconds)
+                .unwrap_or(1200);
             let html = format!(
-                "<blockquote>已加入流媒体日字追更并通知 Worker 开始抓取</blockquote>{}",
-                build_watch_detail_rich(&watch, ingested, false)
+                "{}<footer>已加入追更并通知 Worker 开始抓取</footer>",
+                build_watch_detail_rich(&watch, ingested, default_iv, false)
             );
             edit_rich(state, query, &html).await;
         }

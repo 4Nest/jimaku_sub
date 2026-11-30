@@ -500,12 +500,21 @@ async fn api_add_subscription(
     Ok(Json(sub))
 }
 
+/// 区分 JSON 中字段省略（None）与显式传入 null（Some(None)）
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct UpdateSubscriptionReq {
     #[serde(default)]
     muted: Option<bool>,
     /// None=不修改, Some(None)=跟随全局, Some(Some(b))=开/关
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     auto_download: Option<Option<bool>>,
     #[serde(default)]
     send_file: Option<bool>,
@@ -622,7 +631,23 @@ struct AddWatchReq {
     #[serde(default)]
     lang_filter: Option<String>,
     #[serde(default)]
+    check_interval_seconds: Option<i64>,
+    #[serde(default)]
     trigger_now: Option<bool>,
+}
+
+fn validate_watch_interval(
+    val: Option<i64>,
+) -> Result<Option<i64>, (StatusCode, Json<ErrorResponse>)> {
+    if let Some(sec) = val {
+        if !(60..=604_800).contains(&sec) {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "单条追更检查周期必须在 60 秒 ~ 7 天 (604800 秒) 之间",
+            ));
+        }
+    }
+    Ok(val)
 }
 
 async fn api_add_watch(
@@ -640,6 +665,8 @@ async fn api_add_watch(
         .map(ToOwned::to_owned)
         .or(parsed.title_ja);
     let anilist_id = req.anilist_id.or(parsed.anilist_id);
+    let check_interval_seconds =
+        validate_watch_interval(req.check_interval_seconds.or(parsed.check_interval_seconds))?;
     let lang_filter = req
         .lang_filter
         .as_deref()
@@ -657,6 +684,7 @@ async fn api_add_watch(
             None,
             anilist_id,
             lang_filter,
+            check_interval_seconds,
         )
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -668,6 +696,8 @@ async fn api_add_watch(
             serde_json::json!({ "watch_id": watch.id }),
         )
         .await;
+    } else {
+        trigger_worker_endpoint(&state, "/config", serde_json::json!({ "recompute": true })).await;
     }
 
     let eps = state
@@ -687,12 +717,15 @@ struct UpdateWatchReq {
     title_ja: Option<String>,
     #[serde(default)]
     title_en: Option<String>,
-    #[serde(default)]
-    anilist_id: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    anilist_id: Option<Option<i32>>,
     #[serde(default)]
     lang_filter: Option<String>,
     #[serde(default)]
     enabled: Option<bool>,
+    /// None=不修改, Some(None)=跟随全局, Some(Some(sec))=单条自定义周期
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    check_interval_seconds: Option<Option<i64>>,
 }
 
 async fn api_update_watch(
@@ -702,6 +735,10 @@ async fn api_update_watch(
     Json(req): Json<UpdateWatchReq>,
 ) -> Result<Json<WatchItemDto>, (StatusCode, Json<ErrorResponse>)> {
     require_auth(&headers, &state).await?;
+    if let Some(opt_sec) = req.check_interval_seconds {
+        validate_watch_interval(opt_sec)?;
+    }
+
     let updated = state
         .db
         .update_streaming_watch_meta(
@@ -711,10 +748,15 @@ async fn api_update_watch(
             req.anilist_id,
             req.lang_filter.as_deref(),
             req.enabled,
+            req.check_interval_seconds,
         )
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "追更任务不存在"))?;
+
+    if req.check_interval_seconds.is_some() || req.enabled.is_some() {
+        trigger_worker_endpoint(&state, "/config", serde_json::json!({ "recompute": true })).await;
+    }
 
     let eps = state
         .db

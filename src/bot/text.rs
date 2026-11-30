@@ -50,11 +50,11 @@ pub fn new_subtitle_card(sub: &NewSubtitle<'_>) -> String {
     );
 
     format!(
-        "<h3>{}</h3>\
+        "<p><b>{}</b></p>\
         <blockquote>{}\
-        文件：<code>{}</code><br>\
+        文件 · <code>{}</code><br>\
         {}\
-        大小：<code>{}</code> · 更新：<code>{}</code><cite>{}</cite></blockquote>\
+        大小 · <code>{}</code> · 更新 · <code>{}</code><cite>{}</cite></blockquote>\
         <hr/>\
         {}\
         <footer>{}</footer>",
@@ -70,7 +70,7 @@ pub fn new_subtitle_card(sub: &NewSubtitle<'_>) -> String {
     )
 }
 
-/// 单个订阅的管理卡片（Bot API 10.5 RichMessage：标题 + 原生复选框策略 + 内置按钮行）
+/// 单个订阅的管理卡片（无衬线标题 + 引用块 + 原生复选框策略 + 内置按钮行）
 pub fn subscription_card(sub: &Subscription, confirm_unsub: bool) -> String {
     let title = sub.title.as_deref().unwrap_or("未命名订阅");
     let keyword_text = if sub.keywords.is_empty() {
@@ -85,33 +85,34 @@ pub fn subscription_card(sub: &Subscription, confirm_unsub: bool) -> String {
         ""
     };
     let adl_desc = match sub.auto_download {
-        None => "自动下载（跟随全局）",
-        Some(true) => "自动下载（强制开启）",
-        Some(false) => "自动下载（强制关闭）",
+        None => "自动下载 · 跟随全局",
+        Some(true) => "自动下载 · 强制开启",
+        Some(false) => "自动下载 · 强制关闭",
     };
     let send_checked = if sub.send_file { " checked" } else { "" };
 
     let buttons = crate::bot::keyboards::subscription_buttons_html(sub, confirm_unsub);
 
     format!(
-        "<h3>{}</h3>\
-        <blockquote>Entry ID：<code>{}</code><br>\
-        过滤规则：<code>{}</code><cite>订阅于 {}</cite></blockquote>\
+        "<p><b>{}</b> · <code>#{}</code></p>\
+        <blockquote>\
+        <b>订阅策略</b>\
         <ul>\
         <li><input type=\"checkbox\"{}>开启新字幕通知</li>\
         <li><input type=\"checkbox\"{}>{}</li>\
-        <li><input type=\"checkbox\"{}>通知后自动发送字幕文件</li>\
+        <li><input type=\"checkbox\"{}>通知后发送字幕文件</li>\
         </ul>\
+        过滤规则 · <code>{}</code><cite>订阅于 {}</cite></blockquote>\
         <hr/>\
         {}",
         html_escape(title),
         sub.entry_id,
-        keyword_text,
-        sub.created_at.format("%Y-%m-%d %H:%M"),
         notify_checked,
         adl_checked,
         adl_desc,
         send_checked,
+        keyword_text,
+        sub.created_at.format("%Y-%m-%d %H:%M"),
         buttons
     )
 }

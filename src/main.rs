@@ -21,7 +21,6 @@ use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, Env
 
 use crate::bot::callbacks::handle_callback;
 use crate::bot::commands::{answer, handle_plain_message, Command};
-use crate::bot::text::html_escape;
 use crate::bot::AppState;
 use crate::config::{Config, LoggingConfig};
 use crate::database::Database;
@@ -143,18 +142,8 @@ async fn main() -> Result<()> {
         .menu_button(MenuButton::Commands)
         .await;
 
-    // 发送 Bot API 10.5 RichMessage 启动主控台卡片（表格 + 手风琴 + 内置彩色胶囊按钮行）
-    let start_rich = format!(
-        "<blockquote>服务已启动 · 检查间隔 <code>{}s</code> · 自动下载 <b>{}</b> · 目录 <code>{}</code></blockquote>{}",
-        state.config.scheduler.interval_seconds,
-        if state.config.download.enabled {
-            "开启"
-        } else {
-            "关闭"
-        },
-        html_escape(&state.config.download.download_path),
-        bot::commands::build_home_rich(&state).await
-    );
+    // 发送 Bot API 10.5 RichMessage 启动主控台卡片
+    let start_rich = bot::commands::build_home_rich_with_note(&state, Some("服务已启动")).await;
     if let Err(e) = state
         .rich_api
         .send_rich(state.allowed_chat_id, &start_rich, None)

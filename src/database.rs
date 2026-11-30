@@ -219,6 +219,9 @@ impl Database {
         .await
         .context("Failed to create streaming tables")?;
 
+        self.ensure_column("streaming_watches", "check_interval_seconds", "INTEGER")
+            .await?;
+
         info!("Database migration completed");
         Ok(())
     }
@@ -796,22 +799,24 @@ impl Database {
         title_en: Option<&str>,
         anilist_id: Option<i32>,
         lang_filter: &str,
+        check_interval_seconds: Option<i64>,
     ) -> Result<StreamingWatch> {
         let now = Utc::now().to_rfc3339();
         let row: StreamingWatchRow = sqlx::query_as(
             "INSERT INTO streaming_watches
-             (platform, series_id, source_url, title_ja, title_en, anilist_id, lang_filter, enabled, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+             (platform, series_id, source_url, title_ja, title_en, anilist_id, lang_filter, enabled, created_at, check_interval_seconds)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
              ON CONFLICT(platform, series_id) DO UPDATE SET
                 source_url = excluded.source_url,
                 title_ja = COALESCE(excluded.title_ja, streaming_watches.title_ja),
                 title_en = COALESCE(excluded.title_en, streaming_watches.title_en),
                 anilist_id = COALESCE(excluded.anilist_id, streaming_watches.anilist_id),
                 lang_filter = excluded.lang_filter,
+                check_interval_seconds = COALESCE(excluded.check_interval_seconds, streaming_watches.check_interval_seconds),
                 enabled = 1,
                 last_error = NULL
              RETURNING id, platform, series_id, source_url, title_ja, title_en, anilist_id,
-                       lang_filter, enabled, created_at, last_checked_at, last_error",
+                       lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds",
         )
         .bind(platform)
         .bind(series_id)
@@ -821,6 +826,7 @@ impl Database {
         .bind(anilist_id)
         .bind(lang_filter)
         .bind(now)
+        .bind(check_interval_seconds)
         .fetch_one(&self.pool)
         .await?;
         Ok(row_to_streaming_watch(row))
@@ -829,11 +835,11 @@ impl Database {
     pub async fn list_streaming_watches(&self, only_enabled: bool) -> Result<Vec<StreamingWatch>> {
         let sql = if only_enabled {
             "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
-                    lang_filter, enabled, created_at, last_checked_at, last_error
+                    lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds
              FROM streaming_watches WHERE enabled = 1 ORDER BY id"
         } else {
             "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
-                    lang_filter, enabled, created_at, last_checked_at, last_error
+                    lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds
              FROM streaming_watches ORDER BY id"
         };
         let rows: Vec<StreamingWatchRow> = sqlx::query_as(sql).fetch_all(&self.pool).await?;
@@ -848,7 +854,7 @@ impl Database {
         let found: Option<StreamingWatchRow> = if let Ok(id) = trimmed.parse::<i64>() {
             sqlx::query_as(
                 "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
-                        lang_filter, enabled, created_at, last_checked_at, last_error
+                        lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds
                  FROM streaming_watches WHERE id = ? OR series_id = ? LIMIT 1",
             )
             .bind(id)
@@ -858,7 +864,7 @@ impl Database {
         } else {
             sqlx::query_as(
                 "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
-                        lang_filter, enabled, created_at, last_checked_at, last_error
+                        lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds
                  FROM streaming_watches WHERE series_id = ? LIMIT 1",
             )
             .bind(trimmed)
@@ -965,7 +971,7 @@ impl Database {
     pub async fn get_streaming_watch_by_id(&self, id: i64) -> Result<Option<StreamingWatch>> {
         let row: Option<StreamingWatchRow> = sqlx::query_as(
             "SELECT id, platform, series_id, source_url, title_ja, title_en, anilist_id,
-                    lang_filter, enabled, created_at, last_checked_at, last_error
+                    lang_filter, enabled, created_at, last_checked_at, last_error, check_interval_seconds
              FROM streaming_watches WHERE id = ?",
         )
         .bind(id)
@@ -989,36 +995,62 @@ impl Database {
         id: i64,
         title_ja: Option<&str>,
         title_en: Option<&str>,
-        anilist_id: Option<i32>,
+        anilist_id: Option<Option<i32>>,
         lang_filter: Option<&str>,
         enabled: Option<bool>,
+        check_interval_seconds: Option<Option<i64>>,
     ) -> Result<Option<StreamingWatch>> {
         let existing = self.get_streaming_watch_by_id(id).await?;
         let Some(cur) = existing else {
             return Ok(None);
         };
-        let next_title_ja = title_ja
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let next_title_en = title_en
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let next_title_ja = match title_ja {
+            Some(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            None => cur.title_ja,
+        };
+        let next_title_en = match title_en {
+            Some(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            None => cur.title_en,
+        };
+        let next_anilist = match anilist_id {
+            Some(v) => v,
+            None => cur.anilist_id,
+        };
         let next_lang = lang_filter
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or(cur.lang_filter);
         let next_enabled = enabled.unwrap_or(cur.enabled);
+        let next_interval = match check_interval_seconds {
+            Some(v) => v,
+            None => cur.check_interval_seconds,
+        };
 
         sqlx::query(
             "UPDATE streaming_watches
-             SET title_ja = ?, title_en = ?, anilist_id = ?, lang_filter = ?, enabled = ?
+             SET title_ja = ?, title_en = ?, anilist_id = ?, lang_filter = ?, enabled = ?, check_interval_seconds = ?
              WHERE id = ?",
         )
-        .bind(next_title_ja.or(cur.title_ja))
-        .bind(next_title_en.or(cur.title_en))
-        .bind(anilist_id.or(cur.anilist_id))
+        .bind(next_title_ja)
+        .bind(next_title_en)
+        .bind(next_anilist)
         .bind(next_lang)
         .bind(i64::from(next_enabled))
+        .bind(next_interval)
         .bind(id)
         .execute(&self.pool)
         .await?;
@@ -1254,6 +1286,7 @@ type StreamingWatchRow = (
     String,
     Option<String>,
     Option<String>,
+    Option<i64>,
 );
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1270,6 +1303,8 @@ pub struct StreamingWatch {
     pub created_at: String,
     pub last_checked_at: Option<String>,
     pub last_error: Option<String>,
+    /// 单条追更自定义检查周期（秒）；None 表示跟随全局 worker_interval_seconds
+    pub check_interval_seconds: Option<i64>,
 }
 
 fn row_to_streaming_watch(row: StreamingWatchRow) -> StreamingWatch {
@@ -1286,6 +1321,7 @@ fn row_to_streaming_watch(row: StreamingWatchRow) -> StreamingWatch {
         created_at,
         last_checked_at,
         last_error,
+        check_interval_seconds,
     ) = row;
     StreamingWatch {
         id,
@@ -1300,6 +1336,7 @@ fn row_to_streaming_watch(row: StreamingWatchRow) -> StreamingWatch {
         created_at,
         last_checked_at,
         last_error,
+        check_interval_seconds,
     }
 }
 
@@ -1550,6 +1587,45 @@ mod tests {
             .await
             .unwrap()
             .contains("http://x/old"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn streaming_watch_check_interval_roundtrips() {
+        let (url, dir) = temp_db_url("watch-interval");
+        let db = Database::new(&url).await.unwrap();
+
+        let created = db
+            .upsert_streaming_watch(
+                "netflix",
+                "83137344",
+                "https://www.netflix.com/title/83137344",
+                Some("テスト"),
+                None,
+                None,
+                "ja",
+                Some(600),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.check_interval_seconds, Some(600));
+
+        // 修改为 3600 秒
+        let updated = db
+            .update_streaming_watch_meta(created.id, None, None, None, None, None, Some(Some(3600)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.check_interval_seconds, Some(3600));
+
+        // 重置为跟随全局（None）
+        let reset = db
+            .update_streaming_watch_meta(created.id, None, None, None, None, None, Some(None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reset.check_interval_seconds, None);
 
         std::fs::remove_dir_all(&dir).ok();
     }

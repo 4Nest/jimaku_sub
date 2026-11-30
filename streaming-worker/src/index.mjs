@@ -5,6 +5,11 @@ import { ManualCookieStore, PLATFORM_DOMAINS } from './cookies.mjs';
 import { AuthExpiredError, syncNetflixWatch } from './netflix.mjs';
 import { syncAmazonWatch } from './amazon.mjs';
 import { syncAbemaWatch } from './abema.mjs';
+import {
+  computeNextWakeDelaySec,
+  effectiveWatchIntervalSec,
+  isWatchDue,
+} from './schedule-utils.mjs';
 
 const INGEST_BASE_URL = (process.env.INGEST_BASE_URL || 'http://jimaku-subscriber:8080').replace(/\/+$/, '');
 const INGEST_TOKEN = (process.env.INGEST_TOKEN || '').trim();
@@ -32,17 +37,37 @@ let running = false;
 let shuttingDown = false;
 let pendingRescan = false;
 let lastCycleAt = null;
+let nextCycleAt = null;
 let scheduleTimer = null;
 
-function rescheduleNextCycle() {
+function rescheduleNextCycle(watches = null) {
   if (scheduleTimer) {
     clearTimeout(scheduleTimer);
     scheduleTimer = null;
   }
   if (shuttingDown) return;
+  const nowMs = Date.now();
+  const delaySec = computeNextWakeDelaySec(watches, intervalSec, nowMs, pausedPlatformFingerprint);
+  nextCycleAt = new Date(nowMs + delaySec * 1000).toISOString();
+  console.log(`[worker] next scheduled wake in ${delaySec}s (${nextCycleAt})`);
   scheduleTimer = setTimeout(() => {
     void runCheckCycle('scheduled');
-  }, intervalSec * 1000);
+  }, delaySec * 1000);
+}
+
+async function recomputeScheduleFromMaster() {
+  if (running || shuttingDown) return;
+  try {
+    const watches = await apiRequest('GET', '/api/watches');
+    const nowMs = Date.now();
+    if (Array.isArray(watches) && watches.some((w) => isWatchDue(w, intervalSec, nowMs) && !pausedPlatformFingerprint.has(String(w.platform || '').toLowerCase()))) {
+      void runCheckCycle('scheduled');
+      return;
+    }
+    rescheduleNextCycle(watches);
+  } catch (_) {
+    rescheduleNextCycle(null);
+  }
 }
 
 async function apiRequest(method, apiPath, body) {
@@ -96,17 +121,26 @@ async function runCheckCycle(reason = 'scheduled', targetWatchId = null) {
     scheduleTimer = null;
   }
   console.log(`[worker] starting check cycle (${reason})...`);
+  let latestWatches = null;
   try {
     await syncIntervalFromMaster();
     const watches = await apiRequest('GET', '/api/watches');
-    if (!Array.isArray(watches) || watches.length === 0) {
+    latestWatches = Array.isArray(watches) ? watches : [];
+    if (latestWatches.length === 0) {
       console.log('[worker] no enabled streaming watches');
       return;
     }
 
-    for (const watch of watches) {
+    const respectPerWatchSchedule = reason === 'scheduled' && targetWatchId === null;
+    for (const watch of latestWatches) {
       if (shuttingDown) break;
       if (targetWatchId !== null && Number(watch.id) !== Number(targetWatchId)) continue;
+
+      if (respectPerWatchSchedule && !isWatchDue(watch, intervalSec, Date.now())) {
+        const eff = effectiveWatchIntervalSec(watch, intervalSec);
+        console.log(`[worker] skipping #${watch.id} (${watch.platform}) — not due yet (interval=${eff}s)`);
+        continue;
+      }
 
       const platform = String(watch.platform || '').toLowerCase();
       const domains = PLATFORM_DOMAINS[platform] || [];
@@ -162,6 +196,7 @@ async function runCheckCycle(reason = 'scheduled', targetWatchId = null) {
         }
 
         pausedPlatformFingerprint.delete(platform);
+        watch.last_checked_at = new Date().toISOString();
         await apiRequest('POST', `/api/watches/${watch.id}/status`, {
           title_ja: result.titleJa || null,
           title_en: null,
@@ -173,6 +208,7 @@ async function runCheckCycle(reason = 'scheduled', targetWatchId = null) {
       } catch (err) {
         const msg = err && err.message ? err.message : String(err);
         console.error(`[worker] ${platform} #${watch.id} failed: ${msg}`);
+        watch.last_checked_at = new Date().toISOString();
         await apiRequest('POST', `/api/watches/${watch.id}/status`, {
           title_ja: null,
           title_en: null,
@@ -203,7 +239,7 @@ async function runCheckCycle(reason = 'scheduled', targetWatchId = null) {
         void runCheckCycle('queued-rescan');
       });
     } else {
-      rescheduleNextCycle();
+      rescheduleNextCycle(latestWatches);
     }
   }
 }
@@ -254,6 +290,7 @@ function startHttpServer() {
           pending_rescan: pendingRescan,
           interval_seconds: intervalSec,
           last_cycle_at: lastCycleAt,
+          next_cycle_at: nextCycleAt,
           paused_platforms: Array.from(pausedPlatformFingerprint.keys()),
           cookies: cookieStore.inspectPlatforms(),
         })
@@ -264,15 +301,19 @@ function startHttpServer() {
     if (req.method === 'POST' && u.pathname === '/config') {
       if (!checkBearer(req, res)) return;
       const body = await readJsonBody(req);
-      const next = Number(body && body.interval_seconds);
-      if (!Number.isFinite(next) || next < 60 || next > 86400) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'interval_seconds must be 60..86400' }));
-        return;
+      if (body && body.interval_seconds !== undefined && body.interval_seconds !== null) {
+        const next = Number(body.interval_seconds);
+        if (!Number.isFinite(next) || next < 60 || next > 86400) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'interval_seconds must be 60..86400' }));
+          return;
+        }
+        intervalSec = Math.round(next);
+        console.log(`[worker] interval updated dynamically to ${intervalSec}s`);
       }
-      intervalSec = Math.round(next);
-      console.log(`[worker] interval updated dynamically to ${intervalSec}s`);
-      if (!running) rescheduleNextCycle();
+      if (!running) {
+        void recomputeScheduleFromMaster();
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, interval_seconds: intervalSec }));
       return;

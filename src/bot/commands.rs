@@ -7,9 +7,9 @@ use teloxide::types::ChatAction;
 use tracing::{error, warn};
 
 use crate::bot::keyboards::{
-    entry_selection_buttons_html, help_buttons_html, home_buttons_html, pager_buttons_html,
-    quick_watch_buttons_html, sources_buttons_html, status_buttons_html, truncate,
-    watch_detail_buttons_html, webui_buttons_html, PAGE_SIZE,
+    entry_selection_buttons_html, format_interval_cn, format_interval_short, help_buttons_html,
+    home_buttons_html, pager_buttons_html, quick_watch_buttons_html, sources_buttons_html,
+    status_buttons_html, truncate, watch_detail_buttons_html, webui_buttons_html, PAGE_SIZE,
 };
 use crate::bot::text::{display_entry_title, html_escape, subscription_card};
 use crate::bot::tg_api::{tg_btn_cb, BtnStyle};
@@ -113,7 +113,7 @@ pub async fn answer(bot: Bot, msg: Message, cmd: Command, state: AppState) -> Re
                 .rich_api
                 .send_rich(
                     chat_id,
-                    "<h4>正在触发全量检查</h4><blockquote>同步范围：Jimaku · GoIndex · 流媒体 Worker</blockquote>",
+                    "<p><b>正在执行全量检查</b></p><blockquote>同步范围 · Jimaku · GoIndex · 流媒体 Worker</blockquote>",
                     Some(msg.id),
                 )
                 .await
@@ -123,8 +123,8 @@ pub async fn answer(bot: Bot, msg: Message, cmd: Command, state: AppState) -> Re
                 Ok(true) => {
                     trigger_streaming_worker(&state, None);
                     let done = format!(
-                        "<h4>全量检查已完成</h4>\
-                        <blockquote>Jimaku 与 GoIndex 轮询结束，已通知流媒体 Worker 同步新集。</blockquote>\
+                        "<p><b>全量检查已完成</b></p>\
+                        <blockquote>Jimaku 与 GoIndex 轮询已结束，已通知流媒体 Worker 同步新集。</blockquote>\
                         <hr/>{}",
                         status_buttons_html(state.webui_url())
                     );
@@ -144,7 +144,7 @@ pub async fn answer(bot: Bot, msg: Message, cmd: Command, state: AppState) -> Re
                 }
                 Err(e) => {
                     let err_html = format!(
-                        "<h4>检查失败</h4><details open><summary>错误详情</summary><pre>{}</pre></details>",
+                        "<p><b>检查失败</b></p><details open><summary>错误详情</summary><pre>{}</pre></details>",
                         html_escape(&e.to_string())
                     );
                     if let Some(m) = mid {
@@ -189,20 +189,29 @@ pub async fn handle_plain_message(_bot: Bot, msg: Message, state: AppState) -> R
         .as_deref()
         .map(html_escape)
         .unwrap_or_else(|| "<i>首次抓取自动识别</i>".to_string());
+    let interval_disp = parsed
+        .check_interval_seconds
+        .map(|s| format!("每 {}", format_interval_cn(s)))
+        .unwrap_or_else(|| "跟随全局周期".to_string());
 
     let html = format!(
-        "<h4>识别到流媒体剧集链接</h4>\
-        <table bordered compact>\
-        <tr><th>平台</th><td><code>{}</code></td></tr>\
-        <tr><th>剧集 ID</th><td><code>{}</code></td></tr>\
-        <tr><th>番名</th><td>{}</td></tr>\
-        </table>\
+        "<p><b>识别到流媒体剧集链接</b></p>\
+        <blockquote>\
+        <b>追更预览</b>\
+        <ul>\
+        <li>平台 · <code>{}</code></li>\
+        <li>剧集 ID · <code>{}</code></li>\
+        <li>番名 · {}</li>\
+        <li>周期 · <code>{}</code></li>\
+        </ul>\
+        </blockquote>\
         <hr/>\
         {}\
-        <footer>点击绿色按钮即可加入追更并立刻抓取日字 SRT</footer>",
+        <footer>点击「加入追更」立即入库并开始提取日文字幕</footer>",
         parsed.platform,
         html_escape(&parsed.series_id),
         title_disp,
+        interval_disp,
         quick_watch_buttons_html(&token, &parsed.source_url)
     );
 
@@ -215,6 +224,7 @@ pub async fn handle_plain_message(_bot: Bot, msg: Message, state: AppState) -> R
             source_url: parsed.source_url,
             title_ja: parsed.title_ja,
             anilist_id: parsed.anilist_id,
+            check_interval_seconds: parsed.check_interval_seconds,
         },
     )
     .await;
@@ -234,8 +244,12 @@ pub async fn send_rich_or_log(
     }
 }
 
-/// 主控台 RichMessage（原生表格 + 折叠手风琴 + 分割线 + 内置彩色胶囊按钮行）
+/// 主控台 RichMessage（无衬线极简卡片 + 呼吸感引用块 + 默认折叠明细 + 均称 2 列胶囊按钮）
 pub async fn build_home_rich(state: &AppState) -> String {
+    build_home_rich_with_note(state, None).await
+}
+
+pub async fn build_home_rich_with_note(state: &AppState, status_note: Option<&str>) -> String {
     let subs_count = state
         .db
         .list_subscriptions()
@@ -250,6 +264,19 @@ pub async fn build_home_rich(state: &AppState) -> String {
     let enabled_watches = watches.iter().filter(|w| w.enabled).count();
     let pushed = state.db.get_channel_pushed_count().await.unwrap_or(0);
     let stats = state.db.get_source_stats().await.unwrap_or_default();
+    let src = state
+        .db
+        .get_effective_source_settings(&state.config)
+        .await
+        .ok();
+    let sched_str = src
+        .as_ref()
+        .map(|s| format_interval_short(s.scheduler_interval_seconds as i64))
+        .unwrap_or_else(|| "5m".to_string());
+    let worker_str = src
+        .as_ref()
+        .map(|s| format_interval_short(s.worker_interval_seconds as i64))
+        .unwrap_or_else(|| "20m".to_string());
     let last_check = state.db.get_last_check_time().await.ok().flatten();
     let last_check_str = last_check
         .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0).map(crate::bot::text::format_time))
@@ -259,35 +286,47 @@ pub async fn build_home_rich(state: &AppState) -> String {
     let amzn_ck = ck.platforms.get("amazon").map(|p| p.count).unwrap_or(0);
     let abema_ck = ck.platforms.get("abema").map(|p| p.count).unwrap_or(0);
 
+    let title_line = match status_note {
+        Some(note) => format!(
+            "<p><b>Jimaku 字幕中控台</b> · <code>{}</code></p>",
+            html_escape(note)
+        ),
+        None => "<p><b>Jimaku 字幕中控台</b></p>".to_string(),
+    };
     let buttons = home_buttons_html(state.webui_url(), state.webui_password());
 
     format!(
-        "<h3>Jimaku 字幕中控台</h3>\
-        <table bordered striped compact>\
-        <tr><th>指标</th><th align=\"right\">当前值</th></tr>\
-        <tr><td>频道累计推送</td><td align=\"right\"><b>{}</b></td></tr>\
-        <tr><td>流媒体追更（启用 / 总计）</td><td align=\"right\"><b>{}</b> / {}</td></tr>\
-        <tr><td>Jimaku 动态订阅</td><td align=\"right\"><b>{}</b></td></tr>\
-        <tr><td>上次轮询检查</td><td align=\"right\"><code>{}</code></td></tr>\
-        </table>\
-        <details><summary>各字幕源统计与手动 Cookie 概览</summary>\
-        <table bordered compact>\
-        <tr><th>来源</th><th align=\"right\">推送</th><th align=\"right\">Cookie</th></tr>\
-        <tr><td>Jimaku</td><td align=\"right\"><code>{}</code></td><td align=\"right\">API</td></tr>\
-        <tr><td>GoIndex</td><td align=\"right\"><code>{}</code></td><td align=\"right\">公开</td></tr>\
-        <tr><td>Netflix</td><td align=\"right\"><code>{}</code></td><td align=\"right\"><code>{}</code> 条</td></tr>\
-        <tr><td>Amazon</td><td align=\"right\"><code>{}</code></td><td align=\"right\"><code>{}</code> 条</td></tr>\
-        <tr><td>ABEMA</td><td align=\"right\"><code>{}</code></td><td align=\"right\"><code>{}</code> 条</td></tr>\
-        </table>\
+        "{}\
+        <blockquote>\
+        <b>运行概览</b>\
+        <ul>\
+        <li>频道累计推送 · <b>{}</b> 条</li>\
+        <li>流媒体追更 · <b>{}</b> 启用 / {} 总计</li>\
+        <li>Jimaku 订阅 · <b>{}</b> 项</li>\
+        <li>轮询周期 · <code>{}</code> / <code>{}</code> · 上次 <code>{}</code></li>\
+        </ul>\
+        </blockquote>\
+        <details><summary>各来源统计与 Cookie（共 {} 条）</summary>\
+        <ul>\
+        <li><b>Jimaku</b> · <code>{}</code> 条 · API</li>\
+        <li><b>GoIndex</b> · <code>{}</code> 条 · 公开</li>\
+        <li><b>Netflix</b> · <code>{}</code> 条 · Cookie <code>{}</code></li>\
+        <li><b>Amazon</b> · <code>{}</code> 条 · Cookie <code>{}</code></li>\
+        <li><b>ABEMA</b> · <code>{}</code> 条 · Cookie <code>{}</code></li>\
+        </ul>\
         </details>\
         <hr/>\
         {}\
-        <footer>直接粘贴 Netflix / Amazon / ABEMA 链接发给我即可一键加入追更</footer>",
+        <footer>直接发送 Netflix / Amazon / ABEMA 链接即可一键追更</footer>",
+        title_line,
         pushed,
         enabled_watches,
         watches.len(),
         subs_count,
+        sched_str,
+        worker_str,
         last_check_str,
+        ck.total_cookies,
         stats.jimaku,
         stats.goindex,
         stats.netflix,
@@ -314,19 +353,24 @@ pub fn build_webui_rich(state: &AppState) -> String {
     };
 
     format!(
-        "<h3>管理后台 WebUI</h3>\
-        <blockquote>地址：{}<br>\
-        登录密码：{}<cite>点击遮罩显示或使用下方按钮一键复制</cite></blockquote>\
+        "<p><b>管理后台 WebUI</b></p>\
+        <blockquote>\
+        <b>访问凭证</b>\
+        <ul>\
+        <li>地址 · {}</li>\
+        <li>密码 · {}</li>\
+        </ul>\
+        <cite>点击遮罩查看，或点下方按钮一键复制</cite></blockquote>\
         <hr/>\
         {}\
-        <footer>支持管理订阅、流媒体追更、字幕源热开关及上传维护手动 cookies.txt</footer>",
+        <footer>支持管理追更独立周期、Jimaku 订阅、订阅源开关与手动 Cookie</footer>",
         url_disp,
         pwd_disp,
         webui_buttons_html(state.webui_url(), pwd)
     )
 }
 
-/// 订阅源与手动 Cookie 速览页（原生复选框 + Cookie 表 + 原地开关按钮）
+/// 订阅源与手动 Cookie 速览页（原生复选框 + 列表 + 原地开关按钮）
 pub async fn build_sources_rich(state: &AppState) -> anyhow::Result<String> {
     let s = state
         .db
@@ -348,7 +392,7 @@ pub async fn build_sources_rich(state: &AppState) -> anyhow::Result<String> {
                 }
             });
         format!(
-            "<tr><td><b>{}</b></td><td align=\"right\"><code>{}</code></td><td><code>{}</code></td></tr>",
+            "<li><b>{}</b> · <code>{}</code> 条 · <code>{}</code></li>",
             label,
             cnt,
             html_escape(&keys)
@@ -359,23 +403,25 @@ pub async fn build_sources_rich(state: &AppState) -> anyhow::Result<String> {
     let gi_chk = if s.goindex_enabled { " checked" } else { "" };
 
     Ok(format!(
-        "<h3>字幕订阅源与手动 Cookie</h3>\
+        "<p><b>字幕订阅源与 Cookie</b></p>\
+        <blockquote>\
+        <b>外部字幕源</b>\
         <ul>\
-        <li><input type=\"checkbox\"{}>Jimaku.cc 轮询同步</li>\
-        <li><input type=\"checkbox\"{}>GoIndex 放送字幕同步（<code>{}</code>）</li>\
+        <li><input type=\"checkbox\"{}>Jimaku.cc · 周期 <code>{}</code></li>\
+        <li><input type=\"checkbox\"{}>GoIndex · <code>{}</code></li>\
         </ul>\
+        <cite>流媒体 Worker 默认周期 {}</cite></blockquote>\
         <details open><summary>手动 Cookie 检出状态（更新于 {}）</summary>\
-        <table bordered striped compact>\
-        <tr><th>平台</th><th align=\"right\">条目</th><th>关键认证项</th></tr>\
-        {}{}{}\
-        </table>\
+        <ul>{}{}{}</ul>\
         </details>\
         <hr/>\
         {}\
-        <footer>点击按钮原地热切换订阅源开关；修改 Cookie 请点按钮前往 WebUI</footer>",
+        <footer>点击按钮热切换开关；编辑周期与 Cookie 请进入 WebUI</footer>",
         jm_chk,
+        format_interval_cn(s.scheduler_interval_seconds as i64),
         gi_chk,
         html_escape(&s.goindex_base_url),
+        format_interval_cn(s.worker_interval_seconds as i64),
         html_escape(ck.updated_at.as_deref().unwrap_or("未创建")),
         row_ck("Netflix", "netflix", false),
         row_ck("Amazon", "amazon", false),
@@ -387,29 +433,28 @@ pub async fn build_sources_rich(state: &AppState) -> anyhow::Result<String> {
 /// /help 命令速查（折叠手风琴示例 + 内置快捷跳转按钮）
 pub fn build_help_rich(state: &AppState) -> String {
     format!(
-        "<h3>Jimaku 字幕 Bot 使用指南</h3>\
-        <p>所有管理面板均采用原生 RichMessage 展示，按钮内置于消息中并支持原地无闪烁切换。</p>\
-        <details open><summary>常用命令</summary>\
-        <table bordered compact>\
-        <tr><th>命令</th><th>说明</th></tr>\
-        <tr><td><code>/menu</code></td><td>打开私聊主控台</td></tr>\
-        <tr><td><code>/watches</code></td><td>分页管理 Netflix / Amazon / ABEMA 追更</td></tr>\
-        <tr><td><code>/listsubs</code></td><td>分页管理 Jimaku 番剧订阅策略</td></tr>\
-        <tr><td><code>/status</code></td><td>查看各字幕源累计推送与运行态</td></tr>\
-        <tr><td><code>/webui</code></td><td>打开管理后台与一键复制密码</td></tr>\
-        <tr><td><code>/checknow</code></td><td>立即触发全量检查</td></tr>\
-        </table>\
-        </details>\
-        <details><summary>流媒体追更与 Jimaku 订阅示例</summary>\
-        <pre><code>/watch https://www.netflix.com/title/83137344 [番名]\n\
-/watch https://www.amazon.co.jp/gp/video/detail/B0XXXXXXXX\n\
+        "<p><b>Jimaku 字幕 Bot 使用指南</b></p>\
+        <blockquote>\
+        <b>常用命令</b>\
+        <ul>\
+        <li><code>/menu</code> · 打开私聊主控台</li>\
+        <li><code>/watches</code> · 管理流媒体追更与单条检查周期</li>\
+        <li><code>/listsubs</code> · 管理 Jimaku 动态订阅策略</li>\
+        <li><code>/status</code> · 查看各来源推送与运行状态</li>\
+        <li><code>/webui</code> · 打开管理后台与复制密码</li>\
+        <li><code>/checknow</code> · 立即触发全量检查</li>\
+        </ul>\
+        </blockquote>\
+        <details><summary>流媒体追更与订阅命令示例</summary>\
+        <pre><code>/watch https://www.netflix.com/title/83137344 [番名] [-i 30m]\n\
+/watch https://www.amazon.co.jp/gp/video/detail/B0XXXXXXXX [-i 1h]\n\
 /watch https://abema.tv/video/title/26-214 [番名]\n\
 /sub 作品名 -r NF|Netflix|ATX\n\
 /download &lt;entry_id&gt;</code></pre>\
         </details>\
         <hr/>\
         {}\
-        <footer>提示：也可直接把流媒体剧集链接粘贴发给我</footer>",
+        <footer>支持 -i 5m / 30m / 1h / 6h / 1d 为单部番设定独立追更周期</footer>",
         help_buttons_html(state.webui_url())
     )
 }
@@ -438,7 +483,7 @@ pub async fn build_status_rich(state: &AppState) -> anyhow::Result<String> {
     let subs_details = if subs.is_empty() {
         String::new()
     } else {
-        let rows: String = subs
+        let items: String = subs
             .iter()
             .take(20)
             .map(|s| {
@@ -449,7 +494,7 @@ pub async fn build_status_rich(state: &AppState) -> anyhow::Result<String> {
                     s.keywords.join("|")
                 };
                 format!(
-                    "<tr><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+                    "<li><b>{}</b> · <code>{}</code> · {}</li>",
                     html_escape(&title),
                     html_escape(&kw),
                     tg_btn_cb("管理", &format!("nav:sub:{}", s.entry_id), BtnStyle::Link)
@@ -457,53 +502,58 @@ pub async fn build_status_rich(state: &AppState) -> anyhow::Result<String> {
             })
             .collect();
         format!(
-            "<details><summary>Jimaku 动态订阅（{} 项）</summary>\
-            <table bordered compact><tr><th>作品</th><th>规则</th><th>操作</th></tr>{}</table>\
-            </details>",
+            "<details><summary>Jimaku 动态订阅（{} 项）</summary><ul>{}</ul></details>",
             subs.len(),
-            rows
+            items
         )
     };
 
     Ok(format!(
-        "<h3>服务运行状态</h3>\
-        <table bordered striped compact>\
-        <tr><th>来源</th><th>状态</th><th align=\"right\">频道推送</th></tr>\
-        <tr><td>Jimaku</td><td>{}</td><td align=\"right\"><code>{}</code></td></tr>\
-        <tr><td>GoIndex</td><td>{}</td><td align=\"right\"><code>{}</code></td></tr>\
-        <tr><td>Netflix</td><td>追更中</td><td align=\"right\"><code>{}</code></td></tr>\
-        <tr><td>Amazon</td><td>追更中</td><td align=\"right\"><code>{}</code></td></tr>\
-        <tr><td>ABEMA</td><td>追更中</td><td align=\"right\"><code>{}</code></td></tr>\
-        </table>\
-        <blockquote>总计频道推送 <b>{}</b> · 私聊通知 <code>{}</code> · 本地下载 <code>{}</code><br>\
-        流媒体追更 <code>{}</code> 项 · 更新周期 <code>{}s / {}s</code> · 上次检查 <code>{}</code></blockquote>\
+        "<p><b>服务运行状态</b></p>\
+        <blockquote>\
+        <b>调度与统计</b>\
+        <ul>\
+        <li>频道累计推送 · <b>{}</b> 条（私聊 <code>{}</code> · 下载 <code>{}</code>）</li>\
+        <li>轮询周期 · Jimaku/GoIndex <code>{}</code> · 流媒体默认 <code>{}</code></li>\
+        <li>流媒体追更 · <code>{}</code> 项 · 上次轮询 <code>{}</code></li>\
+        </ul>\
+        </blockquote>\
+        <details open><summary>各来源推送明细</summary>\
+        <ul>\
+        <li><b>Jimaku</b>（{}）· <code>{}</code> 条</li>\
+        <li><b>GoIndex</b>（{}）· <code>{}</code> 条</li>\
+        <li><b>Netflix</b> · <code>{}</code> 条</li>\
+        <li><b>Amazon</b> · <code>{}</code> 条</li>\
+        <li><b>ABEMA</b> · <code>{}</code> 条</li>\
+        </ul>\
+        </details>\
         {}\
         <hr/>\
         {}",
-        if src.jimaku_enabled { "开启" } else { "关闭" },
+        channel_pushed,
+        notified,
+        downloaded,
+        format_interval_cn(src.scheduler_interval_seconds as i64),
+        format_interval_cn(src.worker_interval_seconds as i64),
+        watches.len(),
+        last_check_str,
+        if src.jimaku_enabled { "开" } else { "关" },
         stats.jimaku,
-        if src.goindex_enabled { "开启" } else { "关闭" },
+        if src.goindex_enabled { "开" } else { "关" },
         stats.goindex,
         stats.netflix,
         stats.amazon,
         stats.abema,
-        channel_pushed,
-        notified,
-        downloaded,
-        watches.len(),
-        src.scheduler_interval_seconds,
-        src.worker_interval_seconds,
-        last_check_str,
         subs_details,
         status_buttons_html(state.webui_url())
     ))
 }
 
-/// Jimaku 动态订阅分页列表 RichMessage（原生表格 + 行内「管理」链接按钮 + 底部翻页胶囊）
+/// Jimaku 动态订阅分页列表 RichMessage
 pub fn build_subs_list_rich(subs: &[Subscription], page: usize) -> String {
     if subs.is_empty() {
         return format!(
-            "<h3>Jimaku 动态订阅</h3>\
+            "<p><b>Jimaku 动态订阅</b></p>\
             <blockquote>当前没有动态订阅。使用 <code>/sub 作品名</code> 添加，或在 WebUI 后台搜索订阅。</blockquote>\
             <hr/>{}",
             pager_buttons_html("subs", 0, 0)
@@ -514,18 +564,18 @@ pub fn build_subs_list_rich(subs: &[Subscription], page: usize) -> String {
     let start = page * PAGE_SIZE;
     let slice = &subs[start..(start + PAGE_SIZE).min(subs.len())];
 
-    let rows: String = slice
+    let items: String = slice
         .iter()
         .map(|s| {
             let title = truncate(s.title.as_deref().unwrap_or("未命名"), 24);
             let status = if s.muted { "静音" } else { "通知" };
             let kw = if s.keywords.is_empty() {
-                "-".to_string()
+                "全部".to_string()
             } else {
                 truncate(&s.keywords.join("|"), 14)
             };
             format!(
-                "<tr><td><b>{}</b></td><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+                "<li><b>{}</b> · <code>{}</code> · {} · {}</li>",
                 html_escape(&title),
                 html_escape(&kw),
                 status,
@@ -535,20 +585,17 @@ pub fn build_subs_list_rich(subs: &[Subscription], page: usize) -> String {
         .collect();
 
     format!(
-        "<h3>Jimaku 动态订阅（共 {} 项）</h3>\
-        <table bordered striped compact>\
-        <tr><th>作品</th><th>规则</th><th>状态</th><th>操作</th></tr>\
-        {}\
-        </table>\
+        "<p><b>Jimaku 动态订阅</b> · 共 {} 项</p>\
+        <blockquote><ul>{}</ul></blockquote>\
         <hr/>\
         {}",
         subs.len(),
-        rows,
+        items,
         pager_buttons_html("subs", page, subs.len())
     )
 }
 
-/// 流媒体追更分页列表 RichMessage（原生表格 + 行内「详情」链接按钮 + 底部翻页胶囊）
+/// 流媒体追更分页列表 RichMessage（列表卡片 + 单条周期标注 + 行内「详情」链接按钮）
 pub async fn build_watches_list_rich(
     state: &AppState,
     watches: &[StreamingWatch],
@@ -556,7 +603,7 @@ pub async fn build_watches_list_rich(
 ) -> String {
     if watches.is_empty() {
         return format!(
-            "<h3>流媒体日字追更</h3>\
+            "<p><b>流媒体日字追更</b></p>\
             <blockquote>暂无追更任务。直接把 Netflix / Amazon / ABEMA 剧集链接粘贴发给我即可一键添加。</blockquote>\
             <hr/>{}",
             pager_buttons_html("watches", 0, 0)
@@ -567,7 +614,7 @@ pub async fn build_watches_list_rich(
     let start = page * PAGE_SIZE;
     let slice = &watches[start..(start + PAGE_SIZE).min(watches.len())];
 
-    let mut rows = String::new();
+    let mut items = String::new();
     for w in slice {
         let plat = match w.platform.as_str() {
             "netflix" => "NF",
@@ -580,7 +627,7 @@ pub async fn build_watches_list_rich(
                 .as_deref()
                 .or(w.title_en.as_deref())
                 .unwrap_or(&w.series_id),
-            20,
+            22,
         );
         let cnt = state
             .db
@@ -597,34 +644,37 @@ pub async fn build_watches_list_rich(
         } else {
             "待检"
         };
-        rows.push_str(&format!(
-            "<tr><td><code>{}</code></td><td>{}</td><td align=\"right\"><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+        let iv = match w.check_interval_seconds {
+            Some(s) => format!("每 {}", format_interval_short(s)),
+            None => "全局".to_string(),
+        };
+        items.push_str(&format!(
+            "<li><code>{}</code> <b>{}</b> · <code>{}</code> 集 · <code>{}</code> · {} · {}</li>",
             plat,
             html_escape(&title),
             cnt,
+            iv,
             st,
             tg_btn_cb("详情", &format!("nav:watch:{}", w.id), BtnStyle::Link)
         ));
     }
 
     format!(
-        "<h3>流媒体日字追更（共 {} 项）</h3>\
-        <table bordered striped compact>\
-        <tr><th>平台</th><th>番名</th><th align=\"right\">集数</th><th>状态</th><th>操作</th></tr>\
-        {}\
-        </table>\
+        "<p><b>流媒体日字追更</b> · 共 {} 项</p>\
+        <blockquote><ul>{}</ul></blockquote>\
         <hr/>\
         {}",
         watches.len(),
-        rows,
+        items,
         pager_buttons_html("watches", page, watches.len())
     )
 }
 
-/// 单条流媒体追更详情 RichMessage（元数据表 + 可选报错折叠块 + 内置彩色胶囊按钮）
+/// 单条流媒体追更详情 RichMessage（支持单条周期展示与原地一键切换）
 pub fn build_watch_detail_rich(
     watch: &StreamingWatch,
     ingested_count: usize,
+    default_worker_interval: u64,
     confirm_delete: bool,
 ) -> String {
     let title = watch
@@ -640,6 +690,13 @@ pub fn build_watch_detail_rich(
         "运行正常"
     } else {
         "待首次检查"
+    };
+    let interval_label = match watch.check_interval_seconds {
+        Some(sec) => format!("每 {}（独立周期）", format_interval_cn(sec)),
+        None => format!(
+            "跟随全局（每 {}）",
+            format_interval_cn(default_worker_interval as i64)
+        ),
     };
     let checked = watch
         .last_checked_at
@@ -666,14 +723,16 @@ pub fn build_watch_detail_rich(
     };
 
     format!(
-        "<h3>{}</h3>\
-        <table bordered compact>\
-        <tr><th>编号 / 平台</th><td><code>#{}</code> · <code>{}</code></td></tr>\
-        <tr><th>剧集 ID</th><td><code>{}</code></td></tr>\
-        <tr><th>已抓推送</th><td><b>{}</b> 集</td></tr>\
-        <tr><th>运行状态</th><td><b>{}</b></td></tr>\
-        <tr><th>上次检查</th><td><code>{}</code></td></tr>\
-        </table>\
+        "<p><b>{}</b> · <code>#{}</code></p>\
+        <blockquote>\
+        <b>任务信息</b>\
+        <ul>\
+        <li>平台 / ID · <code>{}</code> · <code>{}</code></li>\
+        <li>已抓推送 · <b>{}</b> 集 · 状态 · <b>{}</b></li>\
+        <li>检查周期 · <code>{}</code></li>\
+        <li>上次检查 · <code>{}</code></li>\
+        </ul>\
+        </blockquote>\
         {}{}\
         <hr/>\
         {}",
@@ -683,6 +742,7 @@ pub fn build_watch_detail_rich(
         html_escape(&watch.series_id),
         ingested_count,
         state_label,
+        interval_label,
         checked,
         err_block,
         confirm_note,
@@ -732,7 +792,7 @@ async fn handle_download(
         .send_rich(
             chat_id,
             &format!(
-                "<h4>正在下载字幕</h4><blockquote>目标 Entry ID：<code>{}</code></blockquote>",
+                "<p><b>正在下载字幕</b></p><blockquote>目标 Entry ID · <code>{}</code></blockquote>",
                 entry_id
             ),
             Some(reply_mid),
@@ -858,12 +918,14 @@ async fn handle_download(
     };
 
     let html = format!(
-        "<h4>{} · 下载完成</h4>\
-        <table bordered compact>\
-        <tr><th>Entry ID</th><td><code>{}</code></td></tr>\
-        <tr><th>新下载 / 跳过 / 失败</th><td><b>{}</b> / {} / {}</td></tr>\
-        <tr><th>目录</th><td><code>{}</code></td></tr>\
-        </table>{}",
+        "<p><b>{} · 下载完成</b></p>\
+        <blockquote>\
+        <ul>\
+        <li>Entry ID · <code>{}</code></li>\
+        <li>新下载 / 跳过 / 失败 · <b>{}</b> / {} / {}</li>\
+        <li>目录 · <code>{}</code></li>\
+        </ul>\
+        </blockquote>{}",
         html_escape(&display_entry_title(&entry)),
         entry.id,
         downloaded,
@@ -932,7 +994,7 @@ async fn handle_subscribe(
                 {
                     Ok(_) => {
                         let html = format!(
-                            "<h4>找到 {} 个匹配作品</h4>\
+                            "<p><b>找到 {} 个匹配作品</b></p>\
                             <p>请选择要订阅的作品：</p>\
                             <hr/>{}",
                             candidates.len(),
@@ -1114,7 +1176,10 @@ async fn handle_unsubscribe(
             send_rich_or_log(
                 state,
                 chat_id,
-                &format!("<h4>匹配到多个已订阅作品</h4><ul>{}</ul>", items),
+                &format!(
+                    "<p><b>匹配到多个已订阅作品</b></p><blockquote><ul>{}</ul></blockquote>",
+                    items
+                ),
                 None,
             )
             .await;
@@ -1232,6 +1297,31 @@ pub fn trigger_streaming_worker(state: &AppState, watch_id: Option<i64>) {
     });
 }
 
+pub fn notify_worker_recompute(state: &AppState) {
+    let raw = state.config.ingest.worker_trigger_url.trim();
+    if raw.is_empty() {
+        return;
+    }
+    let base = raw.trim_end_matches("/trigger").trim_end_matches('/');
+    let url = format!("{}/config", base);
+    let token = state.config.ingest.token.trim().to_string();
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut req = client
+            .post(&url)
+            .json(&serde_json::json!({ "recompute": true }));
+        if !token.is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", token));
+        }
+        if let Err(e) = req.send().await {
+            warn!("Failed to notify worker recompute at {}: {}", url, e);
+        }
+    });
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParsedWatchArgs {
     pub platform: &'static str,
@@ -1239,13 +1329,38 @@ pub struct ParsedWatchArgs {
     pub source_url: String,
     pub title_ja: Option<String>,
     pub anilist_id: Option<i32>,
+    pub check_interval_seconds: Option<i64>,
+}
+
+/// 解析周期字符串（支持 `600` / `10m` / `1h` / `1d`，有效范围 60s ~ 7d）
+pub fn parse_duration_seconds(raw: &str) -> Option<i64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let sec = if let Some(v) = s.strip_suffix('d') {
+        v.parse::<i64>().ok()?.checked_mul(86_400)?
+    } else if let Some(v) = s.strip_suffix('h') {
+        v.parse::<i64>().ok()?.checked_mul(3_600)?
+    } else if let Some(v) = s.strip_suffix('m') {
+        v.parse::<i64>().ok()?.checked_mul(60)?
+    } else if let Some(v) = s.strip_suffix('s') {
+        v.parse::<i64>().ok()?
+    } else {
+        s.parse::<i64>().ok()?
+    };
+    if (60..=604_800).contains(&sec) {
+        Some(sec)
+    } else {
+        None
+    }
 }
 
 pub fn parse_watch_args(raw: &str) -> std::result::Result<ParsedWatchArgs, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(
-            "用法:\n/watch https://www.netflix.com/title/81234567 [番名]\n/watch https://www.amazon.co.jp/gp/video/detail/B0XXXXXXXX [番名]\n/watch https://abema.tv/video/title/26-214 [番名]\n/watch nf 81234567 [番名] [-a 154587]\n/watch amzn B0XXXXXXXX [番名]\n/watch abema 26-214 [番名]",
+            "用法:\n/watch https://www.netflix.com/title/81234567 [番名] [-i 30m]\n/watch https://www.amazon.co.jp/gp/video/detail/B0XXXXXXXX [番名] [-i 1h]\n/watch https://abema.tv/video/title/26-214 [番名]\n/watch nf 81234567 [番名] [-a 154587] [-i 10m]\n/watch amzn B0XXXXXXXX [番名]\n/watch abema 26-214 [番名]",
         );
     }
 
@@ -1308,10 +1423,19 @@ pub fn parse_watch_args(raw: &str) -> std::result::Result<ParsedWatchArgs, &'sta
 
     let mut title_parts: Vec<&str> = Vec::new();
     let mut anilist_id: Option<i32> = None;
+    let mut check_interval_seconds: Option<i64> = None;
     let mut i = idx;
     while i < tokens.len() {
         if (tokens[i] == "-a" || tokens[i] == "--anilist") && i + 1 < tokens.len() {
             anilist_id = tokens[i + 1].parse::<i32>().ok();
+            i += 2;
+            continue;
+        }
+        if (tokens[i] == "-i" || tokens[i] == "--interval") && i + 1 < tokens.len() {
+            check_interval_seconds = Some(
+                parse_duration_seconds(tokens[i + 1])
+                    .ok_or("检查周期格式无效（支持如 300 / 10m / 1h / 1d，范围 60s~7d）")?,
+            );
             i += 2;
             continue;
         }
@@ -1331,6 +1455,7 @@ pub fn parse_watch_args(raw: &str) -> std::result::Result<ParsedWatchArgs, &'sta
         source_url,
         title_ja,
         anilist_id,
+        check_interval_seconds,
     })
 }
 
@@ -1443,6 +1568,7 @@ async fn handle_watch(
             None,
             parsed.anilist_id,
             "ja",
+            parsed.check_interval_seconds,
         )
         .await
     {
@@ -1455,9 +1581,15 @@ async fn handle_watch(
                 .await
                 .map(|v| v.len())
                 .unwrap_or(0);
+            let default_iv = state
+                .db
+                .get_effective_source_settings(&state.config)
+                .await
+                .map(|s| s.worker_interval_seconds)
+                .unwrap_or(1200);
             let html = format!(
-                "<blockquote>已添加流媒体日字追更并通知 Worker 立即抓取</blockquote>{}",
-                build_watch_detail_rich(&watch, ingested, false)
+                "{}<footer>已加入追更并通知 Worker 立即抓取</footer>",
+                build_watch_detail_rich(&watch, ingested, default_iv, false)
             );
             send_rich_or_log(state, chat_id, &html, Some(reply_mid)).await;
         }
@@ -1540,14 +1672,16 @@ mod tests {
 
     #[test]
     fn parses_streaming_watch_urls_and_shorthands() {
-        let nf =
-            parse_watch_args("https://www.netflix.com/watch/81726714 葬送のフリーレン -a 154587")
-                .unwrap();
+        let nf = parse_watch_args(
+            "https://www.netflix.com/watch/81726714 葬送のフリーレン -a 154587 -i 30m",
+        )
+        .unwrap();
         assert_eq!(nf.platform, "netflix");
         assert_eq!(nf.series_id, "81726714");
         assert_eq!(nf.source_url, "https://www.netflix.com/title/81726714");
         assert_eq!(nf.title_ja.as_deref(), Some("葬送のフリーレン"));
         assert_eq!(nf.anilist_id, Some(154587));
+        assert_eq!(nf.check_interval_seconds, Some(1800));
 
         let amzn =
             parse_watch_args("https://www.amazon.co.jp/gp/video/detail/B0DJ123456/ref=atv_dp")
