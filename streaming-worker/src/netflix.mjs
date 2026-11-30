@@ -4,6 +4,7 @@ import { chromium } from 'playwright';
 import path from 'node:path';
 import fs from 'node:fs';
 import { convertSubtitleToSrt, sanitizeFilename } from './converter.mjs';
+import { resolveWatchJapaneseMeta } from './title-resolver.mjs';
 
 const SUB_TYPES = {
   subtitles: '',
@@ -199,12 +200,27 @@ export async function syncNetflixWatch({
 }) {
   const meta = await fetchNetflixMetadata(watch.series_id, cookieStore, proxyUrl);
 
+  const metaDispatcher = createDispatcher(proxyUrl);
+  let resolved;
+  try {
+    resolved = await resolveWatchJapaneseMeta({
+      watch,
+      platformTitle: meta.title,
+      netflixSeriesId: meta.showId || watch.series_id,
+      dispatcher: metaDispatcher,
+    });
+  } finally {
+    if (metaDispatcher) await metaDispatcher.close();
+  }
+
   const alreadySet = new Set(watch.ingested_episodes || []);
   const pendingEpisodes = meta.episodes.filter((ep) => !alreadySet.has(ep.episodeId));
-  const titleJa = watch.title_ja || meta.title || watch.series_id;
+  const titleJa = resolved.titleJa;
+  const titleEn = resolved.titleEn;
+  const anilistId = resolved.anilistId;
 
   if (pendingEpisodes.length === 0) {
-    return { titleJa, fetched: 0, total: meta.episodes.length };
+    return { titleJa, titleEn, anilistId, fetched: 0, total: meta.episodes.length };
   }
 
   const nfProfileDir = path.join(profileDir, 'netflix');
@@ -390,8 +406,8 @@ export async function syncNetflixWatch({
           track_key: tr.trackKey,
           file_name: fileName,
           title_ja: titleJa,
-          title_en: watch.title_en || null,
-          anilist_id: watch.anilist_id || null,
+          title_en: titleEn || watch.title_en || null,
+          anilist_id: anilistId || watch.anilist_id || null,
           source_url: watch.source_url,
           content_base64: Buffer.from(srtText, 'utf8').toString('base64'),
         });
@@ -411,5 +427,5 @@ export async function syncNetflixWatch({
     if (dispatcher) await dispatcher.close();
   }
 
-  return { titleJa, fetched: fetchedCount, total: meta.episodes.length };
+  return { titleJa, titleEn, anilistId, fetched: fetchedCount, total: meta.episodes.length };
 }

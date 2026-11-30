@@ -54,6 +54,8 @@ struct WatchWithProgress {
 struct WatchStatusPayload {
     title_ja: Option<String>,
     title_en: Option<String>,
+    #[serde(default)]
+    anilist_id: Option<i32>,
     last_error: Option<String>,
 }
 
@@ -222,6 +224,7 @@ async fn update_watch_status(
             id,
             payload.title_ja.as_deref(),
             payload.title_en.as_deref(),
+            payload.anilist_id,
             payload.last_error.as_deref(),
         )
         .await

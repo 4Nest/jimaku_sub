@@ -5,6 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { convertSubtitleToSrt, sanitizeFilename } from './converter.mjs';
 import { AuthExpiredError } from './netflix.mjs';
+import { resolveWatchJapaneseMeta } from './title-resolver.mjs';
 
 const USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -286,12 +287,19 @@ export async function syncAmazonWatch({
       catalog = parseAmazonCatalog(await extractScripts(), extraWidgets);
     }
 
-    const titleJa = watch.title_ja || catalog.title || watch.series_id;
+    const resolved = await resolveWatchJapaneseMeta({
+      watch,
+      platformTitle: catalog.title,
+      dispatcher,
+    });
+    const titleJa = resolved.titleJa;
+    const titleEn = resolved.titleEn;
+    const anilistId = resolved.anilistId;
     const alreadySet = new Set(watch.ingested_episodes || []);
     const pendingItems = catalog.items.filter((it) => !alreadySet.has(it.episodeId));
 
     if (pendingItems.length === 0) {
-      return { titleJa, fetched: 0, total: catalog.items.length };
+      return { titleJa, titleEn, anilistId, fetched: 0, total: catalog.items.length };
     }
 
     // 若详情页尚未自然触发 GetVodPlaybackResources，则从页面脚本或正确的 atv-ps 端点推导
@@ -400,8 +408,8 @@ export async function syncAmazonWatch({
           track_key: trackKey,
           file_name: fileName,
           title_ja: titleJa,
-          title_en: watch.title_en || null,
-          anilist_id: watch.anilist_id || null,
+          title_en: titleEn || watch.title_en || null,
+          anilist_id: anilistId || watch.anilist_id || null,
           source_url: watch.source_url,
           content_base64: Buffer.from(srtText, 'utf8').toString('base64'),
         });
@@ -417,7 +425,7 @@ export async function syncAmazonWatch({
       cookieStore.mergeBrowserCookies('amazon', freshCookies);
     } catch (_) {}
 
-    return { titleJa, fetched: fetchedCount, total: catalog.items.length };
+    return { titleJa, titleEn, anilistId, fetched: fetchedCount, total: catalog.items.length };
   } finally {
     await context.close();
     if (dispatcher) await dispatcher.close();

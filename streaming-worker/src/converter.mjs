@@ -321,6 +321,7 @@ export function convertSubtitleToSrt(rawText, srcExt = '', options = { keepRuby:
 
 export function sanitizeFilename(name) {
   return String(name || '')
+    .replace(/[\uFEFF\u200B-\u200F\u202A-\u202E]/g, '')
     .replace(/[:*?"<>|\\\/]+/g, '_')
     .replace(/\s+/g, '.')
     .replace(/\.{2,}/g, '.')

@@ -1,6 +1,7 @@
 // TVer（tver.jp）纯 HTTP 免登录日文字幕提取模块（支持全量当季动画自动扫描 + 单剧/单集追更）
 import { ProxyAgent, fetch as undiciFetch } from 'undici';
 import { convertSubtitleToSrt, sanitizeFilename } from './converter.mjs';
+import { resolveWatchJapaneseMeta } from './title-resolver.mjs';
 import {
   collectTverSubtitleEpisodes,
   deriveTverEpisodeTag,
@@ -146,7 +147,14 @@ export async function syncTverWatch({ watch, proxyUrl = '', keepRuby = true, onS
 
     const alreadySet = new Set(watch.ingested_episodes || []);
     const pending = candidates.filter((c) => !alreadySet.has(c.episodeId));
-    let titleJa = watch.title_ja || candidates[0]?.seriesTitle || watch.series_id;
+    const resolved = await resolveWatchJapaneseMeta({
+      watch,
+      platformTitle: candidates[0]?.seriesTitle || '',
+      dispatcher,
+    });
+    let titleJa = resolved.titleJa;
+    let titleEn = resolved.titleEn;
+    let anilistId = resolved.anilistId;
     let fetched = 0;
 
     for (const ep of pending) {
@@ -157,7 +165,16 @@ export async function syncTverWatch({ watch, proxyUrl = '', keepRuby = true, onS
         keepRuby,
       });
       if (!sub) continue;
-      if (!watch.title_ja && sub.seriesTitle) titleJa = sub.seriesTitle;
+      if (!watch.title_ja && sub.seriesTitle && titleJa === watch.series_id) {
+        const epMeta = await resolveWatchJapaneseMeta({
+          watch,
+          platformTitle: sub.seriesTitle,
+          dispatcher,
+        });
+        titleJa = epMeta.titleJa;
+        titleEn = epMeta.titleEn || titleEn;
+        anilistId = epMeta.anilistId || anilistId;
+      }
       const epTag = deriveTverEpisodeTag(ep.episodeTitle || sub.episodeTitle, ep.episodeId);
       const fileName = `${sanitizeFilename(titleJa)}.${epTag}.WEBRip.TVer.ja[cc].srt`;
       await onSubtitle({
@@ -167,15 +184,15 @@ export async function syncTverWatch({ watch, proxyUrl = '', keepRuby = true, onS
         track_key: 'ja[cc]',
         file_name: fileName,
         title_ja: titleJa,
-        title_en: watch.title_en || null,
-        anilist_id: watch.anilist_id || null,
+        title_en: titleEn || watch.title_en || null,
+        anilist_id: anilistId || watch.anilist_id || null,
         source_url: `https://tver.jp/episodes/${ep.episodeId}`,
         content_base64: Buffer.from(sub.srtText, 'utf8').toString('base64'),
       });
       fetched += 1;
       await sleep(300);
     }
-    return { titleJa, fetched, total: candidates.length };
+    return { titleJa, titleEn, anilistId, fetched, total: candidates.length };
   } finally {
     if (dispatcher) await dispatcher.close();
   }

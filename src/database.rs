@@ -897,18 +897,21 @@ impl Database {
         id: i64,
         title_ja: Option<&str>,
         title_en: Option<&str>,
+        anilist_id: Option<i32>,
         last_error: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
             "UPDATE streaming_watches
              SET title_ja = COALESCE(?, title_ja),
                  title_en = COALESCE(?, title_en),
+                 anilist_id = COALESCE(?, anilist_id),
                  last_checked_at = ?,
                  last_error = ?
              WHERE id = ?",
         )
         .bind(title_ja.filter(|s| !s.trim().is_empty()))
         .bind(title_en.filter(|s| !s.trim().is_empty()))
+        .bind(anilist_id)
         .bind(Utc::now().to_rfc3339())
         .bind(last_error.filter(|s| !s.trim().is_empty()))
         .bind(id)

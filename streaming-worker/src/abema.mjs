@@ -4,6 +4,7 @@ import { chromium } from 'playwright';
 import path from 'node:path';
 import fs from 'node:fs';
 import { convertSubtitleToSrt, sanitizeFilename } from './converter.mjs';
+import { resolveWatchJapaneseMeta } from './title-resolver.mjs';
 import {
   buildAbemaManifestUrl,
   buildAbemaVttUrl,
@@ -152,12 +153,11 @@ export async function syncAbemaWatch({
 
   try {
     const singleEpId = extractAbemaEpisodeId(watch.source_url) || extractAbemaEpisodeId(watch.series_id);
-    let titleJa = watch.title_ja || '';
+    let rawTitle = '';
     let episodes = [];
 
     if (singleEpId) {
       episodes = [{ episodeId: singleEpId, text: '' }];
-      if (!titleJa) titleJa = watch.series_id;
     } else {
       const discovered = await discoverAbemaEpisodes({
         sourceUrl: watch.source_url,
@@ -166,18 +166,23 @@ export async function syncAbemaWatch({
         proxyUrl,
         profileDir,
       });
-      if (!titleJa && discovered.title) {
-        titleJa = discovered.title;
-      }
+      rawTitle = discovered.title || '';
       episodes = discovered.episodes || [];
     }
 
-    if (!titleJa) titleJa = watch.series_id;
+    const resolved = await resolveWatchJapaneseMeta({
+      watch,
+      platformTitle: rawTitle,
+      dispatcher,
+    });
+    const titleJa = resolved.titleJa;
+    const titleEn = resolved.titleEn;
+    const anilistId = resolved.anilistId;
 
     const alreadySet = new Set(watch.ingested_episodes || []);
     const pending = episodes.filter((ep) => !alreadySet.has(ep.episodeId));
     if (pending.length === 0) {
-      return { titleJa, fetched: 0, total: episodes.length };
+      return { titleJa, titleEn, anilistId, fetched: 0, total: episodes.length };
     }
 
     const cookieHeader = cookieStore.getCookieHeader('https://abema.tv/').header;
@@ -218,8 +223,8 @@ export async function syncAbemaWatch({
         track_key: 'ja[cc]',
         file_name: fileName,
         title_ja: titleJa,
-        title_en: watch.title_en || null,
-        anilist_id: watch.anilist_id || null,
+        title_en: titleEn || watch.title_en || null,
+        anilist_id: anilistId || watch.anilist_id || null,
         source_url: watch.source_url,
         content_base64: Buffer.from(srtText, 'utf8').toString('base64'),
       });
@@ -228,7 +233,7 @@ export async function syncAbemaWatch({
       await sleep(randomDelayMs());
     }
 
-    return { titleJa, fetched: fetchedCount, total: episodes.length };
+    return { titleJa, titleEn, anilistId, fetched: fetchedCount, total: episodes.length };
   } finally {
     if (dispatcher) await dispatcher.close();
   }

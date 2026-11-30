@@ -225,7 +225,7 @@ async function runCheckCycle(reason = 'scheduled', targetWatchId = null) {
         }
 
         if (watch.bundle_zip && bundleEntries.length > 0) {
-          const finalTitle = watch.title_ja || result.titleJa || watch.series_id;
+          const finalTitle = result.titleJa || watch.title_ja || watch.series_id;
           const zipBuf = buildZipBuffer(bundleEntries);
           const zipName = `${sanitizeFilename(finalTitle)}.WEBRip.${platformDisplayName(platform)}.ja[cc].zip`;
           const bResp = await apiRequest('POST', '/api/ingest-bundle', {
@@ -235,8 +235,8 @@ async function runCheckCycle(reason = 'scheduled', targetWatchId = null) {
             episode_ids: Array.from(bundleEpisodeIds),
             file_name: zipName,
             title_ja: finalTitle,
-            title_en: watch.title_en || null,
-            anilist_id: watch.anilist_id || null,
+            title_en: result.titleEn || watch.title_en || null,
+            anilist_id: result.anilistId || watch.anilist_id || null,
             source_url: watch.source_url,
             content_base64: zipBuf.toString('base64'),
             disable_after_push: true,
@@ -248,7 +248,8 @@ async function runCheckCycle(reason = 'scheduled', targetWatchId = null) {
         watch.last_checked_at = new Date().toISOString();
         await apiRequest('POST', `/api/watches/${watch.id}/status`, {
           title_ja: result.titleJa || null,
-          title_en: null,
+          title_en: result.titleEn || null,
+          anilist_id: result.anilistId || null,
           last_error: null,
         });
         console.log(
