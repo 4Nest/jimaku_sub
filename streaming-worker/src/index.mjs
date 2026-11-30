@@ -1,4 +1,4 @@
-// 流媒体日字自动抓取 Worker 入口：定时轮询 + HTTP 控制接口 + 本地手动 Cookie 变更自动恢复（支持 Netflix / Amazon / ABEMA）
+// 流媒体日字自动抓取 Worker 入口：动态更新周期 + 触发排队续跑 + HTTP 控制接口 + 手动 Cookie 变更自动恢复（Netflix / Amazon / ABEMA）
 import http from 'node:http';
 import fs from 'node:fs';
 import { ManualCookieStore, PLATFORM_DOMAINS } from './cookies.mjs';
@@ -8,7 +8,6 @@ import { syncAbemaWatch } from './abema.mjs';
 
 const INGEST_BASE_URL = (process.env.INGEST_BASE_URL || 'http://jimaku-subscriber:8080').replace(/\/+$/, '');
 const INGEST_TOKEN = (process.env.INGEST_TOKEN || '').trim();
-const INTERVAL_SEC = Math.max(60, parseInt(process.env.WORKER_INTERVAL_SECONDS || '1200', 10) || 1200);
 const TRIGGER_PORT = parseInt(process.env.WORKER_PORT || '8090', 10) || 8090;
 const PROFILE_DIR = process.env.WORKER_PROFILE_DIR || '/app/profile';
 const KEEP_RUBY = (process.env.KEEP_RUBY || 'true').toLowerCase() !== 'false';
@@ -26,11 +25,25 @@ if (!INGEST_TOKEN) {
 const COOKIES_FILE = (process.env.COOKIES_FILE || `${PROFILE_DIR}/cookies.txt`).trim();
 const cookieStore = new ManualCookieStore({ cookiesFile: COOKIES_FILE });
 
-// 某平台认证失效后记录该平台 Cookie 的内容指纹，仅当手动更新该平台 Cookie 后才自动恢复（避免刷屏）
+// 某平台认证失效后记录该平台 Cookie 内容指纹，仅当手动更新该平台 Cookie 后才自动恢复
 const pausedPlatformFingerprint = new Map();
+let intervalSec = Math.max(60, Math.min(86400, parseInt(process.env.WORKER_INTERVAL_SECONDS || '1200', 10) || 1200));
 let running = false;
 let shuttingDown = false;
+let pendingRescan = false;
 let lastCycleAt = null;
+let scheduleTimer = null;
+
+function rescheduleNextCycle() {
+  if (scheduleTimer) {
+    clearTimeout(scheduleTimer);
+    scheduleTimer = null;
+  }
+  if (shuttingDown) return;
+  scheduleTimer = setTimeout(() => {
+    void runCheckCycle('scheduled');
+  }, intervalSec * 1000);
+}
 
 async function apiRequest(method, apiPath, body) {
   const res = await fetch(`${INGEST_BASE_URL}${apiPath}`, {
@@ -50,6 +63,17 @@ async function apiRequest(method, apiPath, body) {
   return res.json();
 }
 
+async function syncIntervalFromMaster() {
+  try {
+    const cfg = await apiRequest('GET', '/api/worker-config');
+    const next = Number(cfg && cfg.worker_interval_seconds);
+    if (Number.isFinite(next) && next >= 60 && next <= 86400 && next !== intervalSec) {
+      console.log(`[worker] synced dynamic interval from master: ${intervalSec}s -> ${next}s`);
+      intervalSec = Math.round(next);
+    }
+  } catch (_) {}
+}
+
 async function sendAlert(platform, message) {
   try {
     await apiRequest('POST', '/api/alert', { platform, message });
@@ -59,13 +83,21 @@ async function sendAlert(platform, message) {
 }
 
 async function runCheckCycle(reason = 'scheduled', targetWatchId = null) {
-  if (running || shuttingDown) {
-    console.log(`[worker] check already running, skipping (${reason})`);
+  if (shuttingDown) return;
+  if (running) {
+    // 并发触发不丢单：标记待续跑，当前轮结束后立即自动补跑全量检查
+    pendingRescan = true;
+    console.log(`[worker] check already running, queued rescan (${reason})`);
     return;
   }
   running = true;
+  if (scheduleTimer) {
+    clearTimeout(scheduleTimer);
+    scheduleTimer = null;
+  }
   console.log(`[worker] starting check cycle (${reason})...`);
   try {
+    await syncIntervalFromMaster();
     const watches = await apiRequest('GET', '/api/watches');
     if (!Array.isArray(watches) || watches.length === 0) {
       console.log('[worker] no enabled streaming watches');
@@ -165,6 +197,14 @@ async function runCheckCycle(reason = 'scheduled', targetWatchId = null) {
     try {
       fs.writeFileSync('/tmp/worker_heartbeat', 'ok');
     } catch (_) {}
+    if (pendingRescan && !shuttingDown) {
+      pendingRescan = false;
+      setImmediate(() => {
+        void runCheckCycle('queued-rescan');
+      });
+    } else {
+      rescheduleNextCycle();
+    }
   }
 }
 
@@ -211,11 +251,30 @@ function startHttpServer() {
       res.end(
         JSON.stringify({
           running,
+          pending_rescan: pendingRescan,
+          interval_seconds: intervalSec,
           last_cycle_at: lastCycleAt,
           paused_platforms: Array.from(pausedPlatformFingerprint.keys()),
           cookies: cookieStore.inspectPlatforms(),
         })
       );
+      return;
+    }
+
+    if (req.method === 'POST' && u.pathname === '/config') {
+      if (!checkBearer(req, res)) return;
+      const body = await readJsonBody(req);
+      const next = Number(body && body.interval_seconds);
+      if (!Number.isFinite(next) || next < 60 || next > 86400) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'interval_seconds must be 60..86400' }));
+        return;
+      }
+      intervalSec = Math.round(next);
+      console.log(`[worker] interval updated dynamically to ${intervalSec}s`);
+      if (!running) rescheduleNextCycle();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, interval_seconds: intervalSec }));
       return;
     }
 
@@ -234,10 +293,11 @@ function startHttpServer() {
         JSON.stringify({
           resumed: platform || 'all',
           paused_platforms: Array.from(pausedPlatformFingerprint.keys()),
-          triggered: trigger && !running,
+          triggered: trigger,
+          queued: trigger && running,
         })
       );
-      if (trigger && !running) {
+      if (trigger) {
         void runCheckCycle('resume');
       }
       return;
@@ -248,10 +308,8 @@ function startHttpServer() {
       const body = await readJsonBody(req);
       const watchId = body && body.watch_id ? Number(body.watch_id) : null;
       res.writeHead(202, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ accepted: true, busy: running }));
-      if (!running) {
-        void runCheckCycle('trigger', Number.isFinite(watchId) ? watchId : null);
-      }
+      res.end(JSON.stringify({ accepted: true, busy: running, queued: running }));
+      void runCheckCycle('trigger', Number.isFinite(watchId) ? watchId : null);
       return;
     }
 
@@ -274,15 +332,11 @@ setTimeout(() => {
   void runCheckCycle('startup');
 }, 10_000);
 
-const timer = setInterval(() => {
-  void runCheckCycle('scheduled');
-}, INTERVAL_SEC * 1000);
-
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
     console.log(`[worker] received ${sig}, shutting down...`);
     shuttingDown = true;
-    clearInterval(timer);
+    if (scheduleTimer) clearTimeout(scheduleTimer);
     server.close(() => process.exit(0));
   });
 }

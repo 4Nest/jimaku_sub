@@ -143,13 +143,9 @@ async fn main() -> Result<()> {
         .menu_button(MenuButton::Commands)
         .await;
 
-    // 发送 Rich Message 启动主控台卡片（附 Bot API 9.4 彩色内嵌按钮）
-    let start_kb = bot::keyboards::home_menu_keyboard(state.webui_url(), state.webui_password());
-    let start_text = format!(
-        "🚀 <b>Jimaku 字幕订阅服务已启动</b>\n\
-        <blockquote>⏰ 检查间隔: <code>{}</code> 秒\n\
-        ⬇️ 自动下载: <b>{}</b> · 📁 <code>{}</code></blockquote>\n\
-        {}",
+    // 发送 Bot API 10.5 RichMessage 启动主控台卡片（表格 + 手风琴 + 内置彩色胶囊按钮行）
+    let start_rich = format!(
+        "<blockquote>服务已启动 · 检查间隔 <code>{}s</code> · 自动下载 <b>{}</b> · 目录 <code>{}</code></blockquote>{}",
         state.config.scheduler.interval_seconds,
         if state.config.download.enabled {
             "开启"
@@ -157,14 +153,14 @@ async fn main() -> Result<()> {
             "关闭"
         },
         html_escape(&state.config.download.download_path),
-        bot::commands::build_home_text(&state).await
+        bot::commands::build_home_rich(&state).await
     );
     if let Err(e) = state
         .rich_api
-        .send_html(state.allowed_chat_id, &start_text, Some(&start_kb), None)
+        .send_rich(state.allowed_chat_id, &start_rich, None)
         .await
     {
-        warn!("Failed to send rich startup card: {}", e);
+        warn!("Failed to send RichMessage startup card: {}", e);
     }
 
     let handler = dptree::entry()

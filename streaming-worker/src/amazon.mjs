@@ -197,6 +197,11 @@ export async function syncAmazonWatch({
 }) {
   const amznProfileDir = path.join(profileDir, 'amazon');
   fs.mkdirSync(amznProfileDir, { recursive: true });
+  for (const lockName of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+    try {
+      fs.rmSync(path.join(amznProfileDir, lockName), { force: true });
+    } catch (_) {}
+  }
   const { cookies } = cookieStore.getSiteCookies(['amazon.co.jp', 'primevideo.com']);
   if (cookies.length === 0) {
     throw new AuthExpiredError('本地 cookies.txt 缺少 amazon.co.jp / primevideo.com 登录 Cookie');

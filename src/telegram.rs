@@ -84,11 +84,10 @@ impl TelegramNotifier {
     }
 
     pub async fn notify_new_subtitle(&self, sub: &NewSubtitle<'_>) -> Result<()> {
-        let text = crate::bot::text::new_subtitle_card(sub);
-        let keyboard = crate::bot::keyboards::download_keyboard(sub.file_id, sub.file_name);
+        let rich_html = crate::bot::text::new_subtitle_card(sub);
 
         self.rich_api
-            .send_html(self.chat_id, &text, Some(&keyboard), None)
+            .send_rich(self.chat_id, &rich_html, None)
             .await?;
         info!("Telegram notification sent for {}", sub.file_name);
         Ok(())

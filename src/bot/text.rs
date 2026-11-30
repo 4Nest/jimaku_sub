@@ -4,123 +4,115 @@ use crate::database::Subscription;
 use crate::jimaku::Entry;
 use crate::telegram::{NewSubtitle, SubtitleSource};
 
-/// 新字幕通知卡片（HTML parse mode，所有外部内容需转义）
+/// 新字幕通知卡片（Bot API 10.5 RichMessage：标题 + 引用元数据块 + 分割线 + 内置彩色胶囊按钮）
 pub fn new_subtitle_card(sub: &NewSubtitle<'_>) -> String {
     let display_name = sub.english_name.unwrap_or(sub.entry_name);
-
     let size_str = format_size(sub.file_size);
 
     let download_status = if sub.downloaded {
-        "✅ 已自动下载到本地"
+        "已自动下载到本地"
     } else {
-        "⬇️ 点击下方按钮发送文件"
+        "点击下方按钮发送字幕文件到当前聊天"
     };
 
     let japanese_line = sub
         .japanese_name
         .filter(|n| !n.is_empty() && *n != display_name)
-        .map(|n| format!("🇯🇵 <code>{}</code>\n", html_escape(n)))
+        .map(|n| format!("日文原名：<code>{}</code><br>", html_escape(n)))
         .unwrap_or_default();
 
     let language_line = detect_language(sub.file_name)
-        .map(|lang| format!("🈳 语言: <code>{}</code>\n", lang))
+        .map(|lang| format!("语言：<code>{}</code><br>", lang))
         .unwrap_or_default();
 
-    let site_link = match sub.source {
-        SubtitleSource::Jimaku { entry_id } => {
-            format!(
-                "<a href=\"https://jimaku.cc/entry/{}\">作品页面</a>",
-                entry_id
-            )
-        }
-        SubtitleSource::GoIndex { site_url } => {
-            format!(
-                "<a href=\"{}\">Nanako 字幕站</a>",
-                html_attr_escape(site_url)
-            )
-        }
-        SubtitleSource::Netflix { title_url } => {
-            format!("<a href=\"{}\">Netflix</a>", html_attr_escape(title_url))
-        }
-        SubtitleSource::Amazon { title_url } => {
-            format!(
-                "<a href=\"{}\">Amazon Prime</a>",
-                html_attr_escape(title_url)
-            )
-        }
-        SubtitleSource::Abema { title_url } => {
-            format!("<a href=\"{}\">ABEMA</a>", html_attr_escape(title_url))
-        }
+    let (source_label, site_url) = match sub.source {
+        SubtitleSource::Jimaku { entry_id } => (
+            "Jimaku".to_string(),
+            format!("https://jimaku.cc/entry/{}", entry_id),
+        ),
+        SubtitleSource::GoIndex { site_url } => ("Nanako 字幕站".to_string(), site_url.to_string()),
+        SubtitleSource::Netflix { title_url } => ("Netflix".to_string(), title_url.to_string()),
+        SubtitleSource::Amazon { title_url } => ("Amazon Prime".to_string(), title_url.to_string()),
+        SubtitleSource::Abema { title_url } => ("ABEMA".to_string(), title_url.to_string()),
     };
 
-    let link_line = match sub.source {
-        SubtitleSource::Netflix { .. }
-        | SubtitleSource::Amazon { .. }
-        | SubtitleSource::Abema { .. } => {
-            format!("🔗 {}", site_link)
+    let direct_url = match sub.source {
+        SubtitleSource::Jimaku { .. } | SubtitleSource::GoIndex { .. } => {
+            Some(sub.file_url).filter(|u| u.starts_with("http://") || u.starts_with("https://"))
         }
-        _ => format!(
-            "🔗 <a href=\"{}\">下载字幕</a> · {}",
-            html_attr_escape(sub.file_url),
-            site_link
-        ),
+        _ => None,
     };
+    let buttons = crate::bot::keyboards::download_buttons_html(
+        sub.file_id,
+        sub.file_name,
+        direct_url,
+        Some(&site_url),
+    );
 
     format!(
-        "🎬 <b>新字幕发布</b>\n\n\
-        📺 <b>{}</b>\n\
+        "<h3>{}</h3>\
         <blockquote>{}\
-        📝 <code>{}</code>\n\
+        文件：<code>{}</code><br>\
         {}\
-        📦 <code>{}</code> · 🕐 <code>{}</code>\n\
-        {}</blockquote>\n\
-        {}",
+        大小：<code>{}</code> · 更新：<code>{}</code><cite>{}</cite></blockquote>\
+        <hr/>\
+        {}\
+        <footer>{}</footer>",
         html_escape(display_name),
         japanese_line,
         html_escape(sub.file_name),
         language_line,
         size_str,
         format_time(sub.file_modified),
-        link_line,
+        html_escape(&source_label),
+        buttons,
         download_status
     )
 }
 
-/// 单个订阅的管理卡片（Rich Message <blockquote> 元数据块）
-pub fn subscription_card(sub: &Subscription) -> String {
+/// 单个订阅的管理卡片（Bot API 10.5 RichMessage：标题 + 原生复选框策略 + 内置按钮行）
+pub fn subscription_card(sub: &Subscription, confirm_unsub: bool) -> String {
     let title = sub.title.as_deref().unwrap_or("未命名订阅");
-
     let keyword_text = if sub.keywords.is_empty() {
         "全部文件".to_string()
     } else {
         html_escape(&sub.keywords.join(" | "))
     };
-
-    let notify_state = if sub.muted {
-        "🔇 已静音"
+    let notify_checked = if sub.muted { "" } else { " checked" };
+    let adl_checked = if sub.auto_download == Some(true) {
+        " checked"
     } else {
-        "🔔 开启"
+        ""
     };
-    let download_state = match sub.auto_download {
-        None => "跟随全局",
-        Some(true) => "开启",
-        Some(false) => "关闭",
+    let adl_desc = match sub.auto_download {
+        None => "自动下载（跟随全局）",
+        Some(true) => "自动下载（强制开启）",
+        Some(false) => "自动下载（强制关闭）",
     };
-    let send_file_state = if sub.send_file { "开启" } else { "关闭" };
+    let send_checked = if sub.send_file { " checked" } else { "" };
+
+    let buttons = crate::bot::keyboards::subscription_buttons_html(sub, confirm_unsub);
 
     format!(
-        "📋 <b>{}</b>\n\
-        <blockquote>🆔 Entry ID: <code>{}</code>\n\
-        🎯 规则: <code>{}</code>\n\
-        🔔 通知: <b>{}</b> · 📥 下载: <b>{}</b> · 📄 发文件: <b>{}</b>\n\
-        🕐 订阅于 <code>{}</code></blockquote>",
+        "<h3>{}</h3>\
+        <blockquote>Entry ID：<code>{}</code><br>\
+        过滤规则：<code>{}</code><cite>订阅于 {}</cite></blockquote>\
+        <ul>\
+        <li><input type=\"checkbox\"{}>开启新字幕通知</li>\
+        <li><input type=\"checkbox\"{}>{}</li>\
+        <li><input type=\"checkbox\"{}>通知后自动发送字幕文件</li>\
+        </ul>\
+        <hr/>\
+        {}",
         html_escape(title),
         sub.entry_id,
         keyword_text,
-        notify_state,
-        download_state,
-        send_file_state,
-        sub.created_at.format("%Y-%m-%d %H:%M")
+        sub.created_at.format("%Y-%m-%d %H:%M"),
+        notify_checked,
+        adl_checked,
+        adl_desc,
+        send_checked,
+        buttons
     )
 }
 
@@ -325,45 +317,6 @@ pub fn display_entry_title(entry: &Entry) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or(&entry.name)
         .to_string()
-}
-
-pub fn format_subscriptions(subs: &[Subscription]) -> String {
-    if subs.is_empty() {
-        return "无动态订阅".to_string();
-    }
-
-    let mut lines = Vec::with_capacity(subs.len());
-    for sub in subs {
-        let title = sub.title.as_deref().unwrap_or("未命名订阅");
-
-        let keyword_text = if sub.keywords.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " / 规则: <code>{}</code>",
-                html_escape(&sub.keywords.join("|"))
-            )
-        };
-
-        let mut flags = String::new();
-        if sub.muted {
-            flags.push_str(" 🔇");
-        }
-        if sub.send_file {
-            flags.push_str(" 📄");
-        }
-
-        lines.push(format!(
-            "  • {}{} (<code>{}</code>{}) 订阅于 {}",
-            html_escape(title),
-            flags,
-            sub.entry_id,
-            keyword_text,
-            sub.created_at.format("%Y-%m-%d %H:%M")
-        ));
-    }
-
-    lines.join("\n")
 }
 
 #[cfg(test)]

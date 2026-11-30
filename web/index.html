@@ -707,8 +707,34 @@
 
             <div id="goindex-test-out" class="muted" style="font-size:12px;margin-top:10px;"></div>
 
+            <div style="margin-top:20px;padding-top:16px;border-top:1px solid var(--border);">
+              <div style="font-weight:600;margin-bottom:10px;">轮询更新周期（热生效，无需重启容器）</div>
+              <div class="form-grid">
+                <div class="field col-6">
+                  <label class="label">Jimaku / GoIndex 检查间隔（秒，60–86400）</label>
+                  <input class="input mono" id="src-sched-interval" type="number" min="60" max="86400" step="30" placeholder="300" />
+                  <div class="filter-bar" style="margin-top:6px;">
+                    <button type="button" class="chip" onclick="setIntervalVal('src-sched-interval', 180)">3 分钟</button>
+                    <button type="button" class="chip" onclick="setIntervalVal('src-sched-interval', 300)">5 分钟</button>
+                    <button type="button" class="chip" onclick="setIntervalVal('src-sched-interval', 600)">10 分钟</button>
+                    <button type="button" class="chip" onclick="setIntervalVal('src-sched-interval', 1800)">30 分钟</button>
+                  </div>
+                </div>
+                <div class="field col-6">
+                  <label class="label">流媒体抓取检查间隔（Netflix/Amazon/ABEMA，秒，60–86400）</label>
+                  <input class="input mono" id="src-worker-interval" type="number" min="60" max="86400" step="60" placeholder="1200" />
+                  <div class="filter-bar" style="margin-top:6px;">
+                    <button type="button" class="chip" onclick="setIntervalVal('src-worker-interval', 600)">10 分钟</button>
+                    <button type="button" class="chip" onclick="setIntervalVal('src-worker-interval', 1200)">20 分钟</button>
+                    <button type="button" class="chip" onclick="setIntervalVal('src-worker-interval', 1800)">30 分钟</button>
+                    <button type="button" class="chip" onclick="setIntervalVal('src-worker-interval', 3600)">1 小时</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             <div style="margin-top:16px;display:flex;gap:10px;">
-              <button class="btn btn-primary" type="submit">保存订阅源配置</button>
+              <button class="btn btn-primary" type="submit">保存订阅源与周期配置</button>
             </div>
           </div>
         </form>
@@ -941,7 +967,7 @@
           <div class="stat-cell">
             <div class="stat-k">上次轮询检查</div>
             <div class="stat-v" style="font-size:16px;padding-top:4px;">${esc(d.last_check_at || '尚未检查')}</div>
-            <div class="stat-sub">间隔 ${d.interval_seconds}s · ${d.checking ? '检查中' : '空闲'}</div>
+            <div class="stat-sub">周期 ${d.interval_seconds}s / 流媒体 ${(d.source_settings && d.source_settings.worker_interval_seconds) || 1200}s · ${d.checking ? '检查中' : '空闲'}</div>
           </div>
         `;
 
@@ -1112,6 +1138,8 @@
       } catch (e) { toast(e.message, 'err'); }
     };
 
+    window.setIntervalVal = (id, secs) => { $(id).value = secs; };
+
     async function loadSources() {
       try {
         const s = await api('/web/api/sources');
@@ -1120,6 +1148,8 @@
         $('src-goindex-url').value = s.goindex_base_url || '';
         $('src-goindex-pwd').value = '';
         $('src-goindex-pwd').placeholder = s.goindex_password_set ? '已设置密码（留空保持不变）' : '未设置密码（可留空）';
+        $('src-sched-interval').value = s.scheduler_interval_seconds || 300;
+        $('src-worker-interval').value = s.worker_interval_seconds || 1200;
       } catch (e) { toast(e.message, 'err'); }
     }
 
@@ -1272,13 +1302,15 @@
         jimaku_enabled: $('src-jimaku-enabled').checked,
         goindex_enabled: $('src-goindex-enabled').checked,
         goindex_base_url: $('src-goindex-url').value.trim(),
+        scheduler_interval_seconds: Number($('src-sched-interval').value) || 300,
+        worker_interval_seconds: Number($('src-worker-interval').value) || 1200,
       };
       if ($('src-goindex-pwd').value.trim()) {
         body.goindex_password = $('src-goindex-pwd').value.trim();
       }
       try {
         await api('/web/api/sources', { method: 'PUT', body: JSON.stringify(body) });
-        toast('字幕订阅源配置已保存并生效');
+        toast('订阅源与更新周期配置已保存并热生效');
         loadSources();
       } catch (e) { toast(e.message, 'err'); }
     });

@@ -10,7 +10,8 @@ use crate::{
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
 use std::{collections::HashMap, sync::Arc};
-use tokio::time::{interval, Duration};
+use tokio::sync::Notify;
+use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -23,6 +24,7 @@ pub struct Scheduler {
     channel: Option<ChannelNotifier>,
     downloader: Arc<Downloader>,
     check_lock: tokio::sync::Mutex<()>,
+    config_notify: Notify,
     last_log_cleanup: std::sync::Mutex<Option<NaiveDate>>,
     sub_entry_cache: tokio::sync::Mutex<HashMap<i64, Entry>>,
 }
@@ -57,16 +59,27 @@ impl Scheduler {
             channel,
             downloader,
             check_lock: tokio::sync::Mutex::new(()),
+            config_notify: Notify::new(),
             last_log_cleanup: std::sync::Mutex::new(None),
             sub_entry_cache: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    pub async fn run(self: Arc<Self>, cancel: CancellationToken) -> Result<()> {
-        let mut ticker = interval(Duration::from_secs(self.config.scheduler.interval_seconds));
-        // Consume the immediate first tick so the manual initial check doesn't double-run.
-        ticker.tick().await;
+    /// 运行时更新轮询周期后立即唤醒调度器应用新周期
+    pub fn notify_config_changed(&self) {
+        self.config_notify.notify_waiters();
+    }
 
+    async fn current_interval_secs(&self) -> u64 {
+        self.db
+            .get_effective_source_settings(&self.config)
+            .await
+            .map(|s| s.scheduler_interval_seconds)
+            .unwrap_or(self.config.scheduler.interval_seconds)
+            .clamp(60, 86_400)
+    }
+
+    pub async fn run(self: Arc<Self>, cancel: CancellationToken) -> Result<()> {
         // 启动即写一次心跳，避免首轮积压推送耗时较长导致容器启动期被标为 unhealthy
         self.write_heartbeat().await;
 
@@ -75,12 +88,17 @@ impl Scheduler {
         }
 
         loop {
+            let secs = self.current_interval_secs().await;
             tokio::select! {
-                _ = ticker.tick() => {
+                _ = tokio::time::sleep(Duration::from_secs(secs)) => {
                     self.maybe_cleanup_logs();
                     if let Err(e) = self.check_scheduled(&cancel).await {
                         error!("Scheduled check failed: {}", e);
                     }
+                }
+                _ = self.config_notify.notified() => {
+                    let next_secs = self.current_interval_secs().await;
+                    info!("Scheduler interval reloaded dynamically: {}s", next_secs);
                 }
                 _ = cancel.cancelled() => {
                     info!("Scheduler received shutdown signal, stopping");
@@ -171,6 +189,8 @@ impl Scheduler {
                 goindex_enabled: self.config.goindex.enabled,
                 goindex_base_url: self.config.goindex.base_url.clone(),
                 goindex_password: self.config.goindex.password.clone(),
+                scheduler_interval_seconds: self.config.scheduler.interval_seconds.max(60),
+                worker_interval_seconds: 1200,
             });
 
         // 3) Jimaku 轮询（独立容错，不阻断 GoIndex 同步）

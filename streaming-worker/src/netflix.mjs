@@ -209,6 +209,11 @@ export async function syncNetflixWatch({
 
   const nfProfileDir = path.join(profileDir, 'netflix');
   fs.mkdirSync(nfProfileDir, { recursive: true });
+  for (const lockName of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+    try {
+      fs.rmSync(path.join(nfProfileDir, lockName), { force: true });
+    } catch (_) {}
+  }
   const { cookies } = cookieStore.getSiteCookies(['netflix.com']);
   if (cookies.length === 0) {
     throw new AuthExpiredError('本地 cookies.txt 缺少 netflix.com Cookie');

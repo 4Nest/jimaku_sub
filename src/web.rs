@@ -29,9 +29,34 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const SESSION_COOKIE_NAME: &str = "jimaku_session";
 
 static SESSIONS: OnceLock<RwLock<BTreeSet<String>>> = OnceLock::new();
+static SESSIONS_LOADED: OnceLock<tokio::sync::OnceCell<()>> = OnceLock::new();
 
 fn session_store() -> &'static RwLock<BTreeSet<String>> {
     SESSIONS.get_or_init(|| RwLock::new(BTreeSet::new()))
+}
+
+async fn ensure_sessions_loaded(state: &IngestState) {
+    let cell = SESSIONS_LOADED.get_or_init(tokio::sync::OnceCell::new);
+    let _ = cell
+        .get_or_init(|| async {
+            if let Ok(saved) = state.db.load_webui_sessions().await {
+                let mut guard = session_store().write().await;
+                for s in saved {
+                    guard.insert(s);
+                }
+            }
+        })
+        .await;
+}
+
+async fn persist_sessions(state: &IngestState) {
+    let list: Vec<String> = {
+        let guard = session_store().read().await;
+        guard.iter().cloned().collect()
+    };
+    if let Err(e) = state.db.save_webui_sessions(&list).await {
+        warn!("Failed to persist WebUI sessions: {}", e);
+    }
 }
 
 pub fn webui_routes() -> Router<IngestState> {
@@ -112,8 +137,9 @@ async fn is_authenticated(headers: &HeaderMap, state: &IngestState) -> bool {
         }
     }
 
-    // 2) Session Cookie
+    // 2) Session Cookie（启动首次惰性加载 SQLite 持久化会话，重启不掉登录）
     if let Some(sid) = extract_cookie(headers, SESSION_COOKIE_NAME) {
+        ensure_sessions_loaded(state).await;
         let guard = session_store().read().await;
         if guard.contains(&sid) {
             return true;
@@ -205,14 +231,17 @@ async fn api_login(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
+    ensure_sessions_loaded(&state).await;
     {
         let mut guard = session_store().write().await;
-        // 限制会话表上限，防止内存无限增长
-        if guard.len() > 64 {
-            guard.clear();
+        if guard.len() >= 32 {
+            if let Some(first) = guard.iter().next().cloned() {
+                guard.remove(&first);
+            }
         }
         guard.insert(sid.clone());
     }
+    persist_sessions(&state).await;
 
     let cookie = format!(
         "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000",
@@ -225,10 +254,13 @@ async fn api_login(
     Ok(resp)
 }
 
-async fn api_logout(headers: HeaderMap) -> Response {
+async fn api_logout(State(state): State<IngestState>, headers: HeaderMap) -> Response {
     if let Some(sid) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        ensure_sessions_loaded(&state).await;
         let mut guard = session_store().write().await;
         guard.remove(&sid);
+        drop(guard);
+        persist_sessions(&state).await;
     }
     let cookie = format!(
         "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
@@ -299,6 +331,8 @@ async fn api_overview(
             goindex_enabled: state.config.goindex.enabled,
             goindex_base_url: state.config.goindex.base_url.clone(),
             goindex_password: state.config.goindex.password.clone(),
+            scheduler_interval_seconds: state.config.scheduler.interval_seconds.max(60),
+            worker_interval_seconds: 1200,
         });
     let worker_status = fetch_worker_status(&state).await;
     let cookies = inspect_cookies_file(Path::new(&state.config.webui.cookies_file));
@@ -306,7 +340,7 @@ async fn api_overview(
     Ok(Json(OverviewResponse {
         checking: state.scheduler.is_checking(),
         last_check_at,
-        interval_seconds: state.config.scheduler.interval_seconds,
+        interval_seconds: settings.scheduler_interval_seconds,
         download_enabled: state.config.download.enabled,
         channel_enabled: state.config.channel.enabled,
         notified_count,
@@ -740,6 +774,8 @@ struct SourceSettingsPublic {
     goindex_enabled: bool,
     goindex_base_url: String,
     goindex_password_set: bool,
+    scheduler_interval_seconds: u64,
+    worker_interval_seconds: u64,
 }
 
 impl From<SourceSettings> for SourceSettingsPublic {
@@ -749,6 +785,8 @@ impl From<SourceSettings> for SourceSettingsPublic {
             goindex_enabled: s.goindex_enabled,
             goindex_base_url: s.goindex_base_url,
             goindex_password_set: !s.goindex_password.trim().is_empty(),
+            scheduler_interval_seconds: s.scheduler_interval_seconds,
+            worker_interval_seconds: s.worker_interval_seconds,
         }
     }
 }
@@ -774,6 +812,10 @@ struct SaveSourcesReq {
     /// None 表示保持原密码；Some("") 表示清空密码；Some(x) 表示更新密码
     #[serde(default)]
     goindex_password: Option<String>,
+    #[serde(default)]
+    scheduler_interval_seconds: Option<u64>,
+    #[serde(default)]
+    worker_interval_seconds: Option<u64>,
 }
 
 async fn api_put_sources(
@@ -800,6 +842,25 @@ async fn api_put_sources(
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    let scheduler_interval_seconds = req
+        .scheduler_interval_seconds
+        .unwrap_or(current.scheduler_interval_seconds);
+    if !(60..=86_400).contains(&scheduler_interval_seconds) {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "Jimaku / GoIndex 更新周期必须在 60 ~ 86400 秒之间",
+        ));
+    }
+    let worker_interval_seconds = req
+        .worker_interval_seconds
+        .unwrap_or(current.worker_interval_seconds);
+    if !(60..=86_400).contains(&worker_interval_seconds) {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "流媒体抓取更新周期必须在 60 ~ 86400 秒之间",
+        ));
+    }
+
     let password = match req.goindex_password {
         Some(p) => p.trim().to_string(),
         None => current.goindex_password,
@@ -814,6 +875,8 @@ async fn api_put_sources(
             url
         },
         goindex_password: password,
+        scheduler_interval_seconds,
+        worker_interval_seconds,
     };
     state
         .db
@@ -821,9 +884,21 @@ async fn api_put_sources(
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    state.scheduler.notify_config_changed();
+    trigger_worker_endpoint(
+        &state,
+        "/config",
+        serde_json::json!({ "interval_seconds": next.worker_interval_seconds }),
+    )
+    .await;
+
     info!(
-        "Updated runtime source settings: jimaku={}, goindex={} ({})",
-        next.jimaku_enabled, next.goindex_enabled, next.goindex_base_url
+        "Updated runtime source settings: jimaku={}, goindex={} ({}), sched={}s, worker={}s",
+        next.jimaku_enabled,
+        next.goindex_enabled,
+        next.goindex_base_url,
+        next.scheduler_interval_seconds,
+        next.worker_interval_seconds
     );
     Ok(Json(SourceSettingsPublic::from(next)))
 }

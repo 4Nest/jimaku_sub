@@ -89,6 +89,7 @@ pub fn build_router(state: IngestState) -> Router {
     let mut router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/api/watches", get(list_watches))
+        .route("/api/worker-config", get(get_worker_config))
         .route("/api/watches/:id/status", post(update_watch_status))
         .route("/api/ingest", post(ingest_subtitle))
         .route("/api/alert", post(send_alert));
@@ -160,6 +161,22 @@ async fn list_watches(
         });
     }
     Ok(Json(out))
+}
+
+async fn get_worker_config(
+    State(state): State<IngestState>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    check_auth(&headers, &state.config.ingest.token)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let settings = state
+        .db
+        .get_effective_source_settings(&state.config)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "worker_interval_seconds": settings.worker_interval_seconds
+    })))
 }
 
 async fn update_watch_status(

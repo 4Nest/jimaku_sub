@@ -1040,7 +1040,7 @@ impl Database {
         Ok(res.rows_affected() > 0)
     }
 
-    /// 读取运行时字幕订阅源配置（SQLite `state.source_settings` 优先，缺省回退启动 Config）
+    /// 读取运行时字幕订阅源与更新周期配置（SQLite `state.source_settings` 优先，缺省回退启动 Config）
     pub async fn get_effective_source_settings(
         &self,
         cfg: &crate::config::Config,
@@ -1054,9 +1054,17 @@ impl Database {
             goindex_enabled: cfg.goindex.enabled,
             goindex_base_url: cfg.goindex.base_url.clone(),
             goindex_password: cfg.goindex.password.clone(),
+            scheduler_interval_seconds: cfg.scheduler.interval_seconds.max(60),
+            worker_interval_seconds: default_worker_interval(),
         };
         if let Some((raw,)) = row {
-            if let Ok(saved) = serde_json::from_str::<SourceSettings>(&raw) {
+            if let Ok(mut saved) = serde_json::from_str::<SourceSettings>(&raw) {
+                if saved.scheduler_interval_seconds < 60 {
+                    saved.scheduler_interval_seconds = cfg.scheduler.interval_seconds.max(60);
+                }
+                if saved.worker_interval_seconds < 60 {
+                    saved.worker_interval_seconds = default_worker_interval();
+                }
                 settings = saved;
             }
         }
@@ -1067,6 +1075,28 @@ impl Database {
         let raw = serde_json::to_string(settings)?;
         sqlx::query(
             "INSERT INTO state (key, value) VALUES ('source_settings', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(raw)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_webui_sessions(&self) -> Result<Vec<String>> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM state WHERE key = 'webui_sessions'")
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row
+            .and_then(|(raw,)| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default())
+    }
+
+    pub async fn save_webui_sessions(&self, sessions: &[String]) -> Result<()> {
+        let raw = serde_json::to_string(sessions)?;
+        sqlx::query(
+            "INSERT INTO state (key, value) VALUES ('webui_sessions', ?)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         )
         .bind(raw)
@@ -1165,12 +1195,28 @@ impl Database {
     }
 }
 
+fn default_scheduler_interval() -> u64 {
+    300
+}
+
+fn default_worker_interval() -> u64 {
+    std::env::var("WORKER_INTERVAL_SECONDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v >= 60)
+        .unwrap_or(1200)
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SourceSettings {
     pub jimaku_enabled: bool,
     pub goindex_enabled: bool,
     pub goindex_base_url: String,
     pub goindex_password: String,
+    #[serde(default = "default_scheduler_interval")]
+    pub scheduler_interval_seconds: u64,
+    #[serde(default = "default_worker_interval")]
+    pub worker_interval_seconds: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

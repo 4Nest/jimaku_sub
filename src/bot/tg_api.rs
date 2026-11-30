@@ -1,116 +1,102 @@
-//! Telegram Bot API 9.4+ 轻量客户端：
-//! 补齐 teloxide 0.13 尚未收录的官方原生特性：
-//! - InlineKeyboardButton.style ("primary" 蓝 / "success" 绿 / "danger" 红)
-//! - InlineKeyboardButton.copy_text (Bot API 7.11 一键复制到剪贴板)
-//! - setMessageReaction (Bot API 7.0 原生 Emoji 表态)
-//! - reply_parameters (Bot API 7.0 上下文引用回复)
-//! - HTML 富文本（<blockquote> / <blockquote expandable> / <tg-spoiler>）
+//! Telegram Bot API 10.5 RichMessage 原生客户端：
+//! - `sendRichMessage`（`rich_message: { html }`）：原生支持 `<h3>`、`<table>`、`<details><summary>`、
+//!   `<hr/>`、`<blockquote>`、`<tg-button-row>`、`<tg-button>`（消息气泡内置彩色胶囊按钮 & copy_text）
+//! - `editMessageText`（`rich_message: { html }`）：原地无闪烁刷新整张 RichMessage 与内置按钮
+//! - `setMessageReaction`：给用户消息点原生 Emoji 表态
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use teloxide::types::{ChatId, MessageId};
 use tracing::debug;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ButtonStyle {
+use crate::bot::text::{html_attr_escape, html_escape};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BtnStyle {
+    Default,
     Primary,
     Success,
     Danger,
+    Link,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct CopyTextButton {
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RichButton {
-    pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub style: Option<ButtonStyle>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub callback_data: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub copy_text: Option<CopyTextButton>,
-}
-
-impl RichButton {
-    pub fn callback(text: impl Into<String>, data: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            style: None,
-            callback_data: Some(data.into()),
-            url: None,
-            copy_text: None,
+impl BtnStyle {
+    fn attr(self) -> &'static str {
+        match self {
+            Self::Default => "",
+            Self::Primary => " style=\"primary\"",
+            Self::Success => " style=\"success\"",
+            Self::Danger => " style=\"danger\"",
+            Self::Link => " style=\"link\"",
         }
-    }
-
-    pub fn url(text: impl Into<String>, url: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            style: None,
-            callback_data: None,
-            url: Some(url.into()),
-            copy_text: None,
-        }
-    }
-
-    /// Bot API 7.11 原生一键复制按钮（限制 1~256 字符）
-    pub fn copy_text(text: impl Into<String>, copy_value: impl Into<String>) -> Self {
-        let mut v = copy_value.into();
-        if v.chars().count() > 256 {
-            v = v.chars().take(256).collect();
-        }
-        Self {
-            text: text.into(),
-            style: None,
-            callback_data: None,
-            url: None,
-            copy_text: Some(CopyTextButton { text: v }),
-        }
-    }
-
-    pub fn primary(mut self) -> Self {
-        self.style = Some(ButtonStyle::Primary);
-        self
-    }
-
-    pub fn success(mut self) -> Self {
-        self.style = Some(ButtonStyle::Success);
-        self
-    }
-
-    pub fn danger(mut self) -> Self {
-        self.style = Some(ButtonStyle::Danger);
-        self
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct RichKeyboard {
-    pub inline_keyboard: Vec<Vec<RichButton>>,
+/// 生成 `<tg-button type="callback_data" ...>`
+pub fn tg_btn_cb(label: &str, data: &str, style: BtnStyle) -> String {
+    format!(
+        "<tg-button type=\"callback_data\"{} data=\"{}\">{}</tg-button>",
+        style.attr(),
+        html_attr_escape(data),
+        html_escape(label)
+    )
 }
 
-impl RichKeyboard {
-    pub fn new(rows: Vec<Vec<RichButton>>) -> Self {
-        Self {
-            inline_keyboard: rows,
-        }
-    }
+/// 生成 `<tg-button type="url" ...>`
+pub fn tg_btn_url(label: &str, url: &str, style: BtnStyle) -> String {
+    let st = if style == BtnStyle::Link {
+        BtnStyle::Default
+    } else {
+        style
+    };
+    format!(
+        "<tg-button type=\"url\"{} url=\"{}\">{}</tg-button>",
+        st.attr(),
+        html_attr_escape(url),
+        html_escape(label)
+    )
+}
 
-    pub fn empty() -> Self {
-        Self {
-            inline_keyboard: Vec::new(),
-        }
+/// 生成 `<tg-button type="copy_text" ...>`（一键复制到剪贴板，1-256 字符）
+pub fn tg_btn_copy(label: &str, copy_value: &str, style: BtnStyle) -> String {
+    let st = if style == BtnStyle::Link {
+        BtnStyle::Default
+    } else {
+        style
+    };
+    let clipped: String = copy_value.chars().take(256).collect();
+    format!(
+        "<tg-button type=\"copy_text\"{} text=\"{}\">{}</tg-button>",
+        st.attr(),
+        html_attr_escape(&clipped),
+        html_escape(label)
+    )
+}
+
+/// 生成 `<tg-button type="disabled" ...>`
+pub fn tg_btn_disabled(label: &str) -> String {
+    format!(
+        "<tg-button type=\"disabled\">{}</tg-button>",
+        html_escape(label)
+    )
+}
+
+/// 生成内置胶囊按钮行 `<tg-button-row align="left">...</tg-button-row>`
+pub fn tg_btn_row(buttons: &[String]) -> String {
+    if buttons.is_empty() {
+        return String::new();
     }
+    format!(
+        "<tg-button-row align=\"left\">{}</tg-button-row>",
+        buttons.join("")
+    )
 }
 
 #[derive(Debug, Serialize)]
-struct LinkPreviewDisabled {
-    is_disabled: bool,
+struct InputRichMessage<'a> {
+    html: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    skip_entity_detection: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -120,33 +106,18 @@ struct ReplyParams {
 }
 
 #[derive(Debug, Serialize)]
-struct SendMessageReq<'a> {
+struct SendRichMessageReq<'a> {
     chat_id: i64,
-    text: &'a str,
-    parse_mode: &'static str,
-    link_preview_options: LinkPreviewDisabled,
+    rich_message: InputRichMessage<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_parameters: Option<ReplyParams>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reply_markup: Option<&'a RichKeyboard>,
 }
 
 #[derive(Debug, Serialize)]
-struct EditMessageTextReq<'a> {
+struct EditRichMessageReq<'a> {
     chat_id: i64,
     message_id: i32,
-    text: &'a str,
-    parse_mode: &'static str,
-    link_preview_options: LinkPreviewDisabled,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reply_markup: Option<&'a RichKeyboard>,
-}
-
-#[derive(Debug, Serialize)]
-struct EditMessageMarkupReq<'a> {
-    chat_id: i64,
-    message_id: i32,
-    reply_markup: &'a RichKeyboard,
+    rich_message: InputRichMessage<'a>,
 }
 
 #[derive(Debug, Serialize)]
@@ -182,25 +153,25 @@ impl TgRichApi {
         }
     }
 
-    pub async fn send_html(
+    /// 发送 Bot API 10.5 RichMessage（含内置表格、手风琴与 `<tg-button-row>` 彩色胶囊按钮）
+    pub async fn send_rich(
         &self,
         chat_id: ChatId,
-        html: &str,
-        keyboard: Option<&RichKeyboard>,
+        rich_html: &str,
         reply_to: Option<MessageId>,
     ) -> Result<MessageId> {
-        let payload = SendMessageReq {
+        let payload = SendRichMessageReq {
             chat_id: chat_id.0,
-            text: html,
-            parse_mode: "HTML",
-            link_preview_options: LinkPreviewDisabled { is_disabled: true },
+            rich_message: InputRichMessage {
+                html: rich_html,
+                skip_entity_detection: false,
+            },
             reply_parameters: reply_to.map(|mid| ReplyParams {
                 message_id: mid.0,
                 allow_sending_without_reply: true,
             }),
-            reply_markup: keyboard,
         };
-        let resp: serde_json::Value = self.post_json("sendMessage", &payload).await?;
+        let resp: serde_json::Value = self.post_json("sendRichMessage", &payload).await?;
         let mid = resp
             .pointer("/result/message_id")
             .and_then(|v| v.as_i64())
@@ -208,44 +179,23 @@ impl TgRichApi {
         Ok(MessageId(mid))
     }
 
-    pub async fn edit_html(
+    /// 原地编辑 RichMessage（`editMessageText` + `rich_message` 字段）
+    pub async fn edit_rich(
         &self,
         chat_id: ChatId,
         message_id: MessageId,
-        html: &str,
-        keyboard: Option<&RichKeyboard>,
+        rich_html: &str,
     ) -> Result<()> {
-        let payload = EditMessageTextReq {
+        let payload = EditRichMessageReq {
             chat_id: chat_id.0,
             message_id: message_id.0,
-            text: html,
-            parse_mode: "HTML",
-            link_preview_options: LinkPreviewDisabled { is_disabled: true },
-            reply_markup: keyboard,
+            rich_message: InputRichMessage {
+                html: rich_html,
+                skip_entity_detection: false,
+            },
         };
         match self
             .post_json::<_, serde_json::Value>("editMessageText", &payload)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) if e.to_string().contains("message is not modified") => Ok(()),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub async fn edit_markup(
-        &self,
-        chat_id: ChatId,
-        message_id: MessageId,
-        keyboard: &RichKeyboard,
-    ) -> Result<()> {
-        let payload = EditMessageMarkupReq {
-            chat_id: chat_id.0,
-            message_id: message_id.0,
-            reply_markup: keyboard,
-        };
-        match self
-            .post_json::<_, serde_json::Value>("editMessageReplyMarkup", &payload)
             .await
         {
             Ok(_) => Ok(()),
@@ -303,32 +253,30 @@ impl TgRichApi {
 
 #[cfg(test)]
 mod tests {
-    use super::{ButtonStyle, RichButton, RichKeyboard};
+    use super::{tg_btn_cb, tg_btn_copy, tg_btn_disabled, tg_btn_row, tg_btn_url, BtnStyle};
 
     #[test]
-    fn serializes_bot_api_9_4_button_style_and_copy_text() {
-        let kb = RichKeyboard::new(vec![
-            vec![
-                RichButton::callback("立即抓取", "wtrig:1").primary(),
-                RichButton::callback("确认删除", "wdely:1").danger(),
-            ],
-            vec![
-                RichButton::callback("加入追更", "wadd:abc").success(),
-                RichButton::copy_text("复制 ID", "83137344"),
-            ],
+    fn renders_bot_api_10_5_rich_buttons_and_rows() {
+        let row = tg_btn_row(&[
+            tg_btn_cb("立即检查", "nav:check", BtnStyle::Primary),
+            tg_btn_url("WebUI", "http://192.9.246.141:8088/", BtnStyle::Success),
+            tg_btn_copy("复制密码", "sec&ret", BtnStyle::Default),
+            tg_btn_cb("删除", "wdely:1", BtnStyle::Danger),
+            tg_btn_disabled("1/3"),
         ]);
-        let json = serde_json::to_value(&kb).unwrap();
-        let row0 = json["inline_keyboard"][0].as_array().unwrap();
-        assert_eq!(row0[0]["style"], "primary");
-        assert_eq!(row0[0]["callback_data"], "wtrig:1");
-        assert_eq!(row0[1]["style"], "danger");
-        assert!(row0[1].get("copy_text").is_none());
-
-        let row1 = json["inline_keyboard"][1].as_array().unwrap();
-        assert_eq!(row1[0]["style"], "success");
-        assert_eq!(row1[1]["copy_text"]["text"], "83137344");
-        assert!(row1[1].get("style").is_none());
-        assert!(row1[1].get("callback_data").is_none());
-        assert_eq!(ButtonStyle::Primary, ButtonStyle::Primary);
+        assert!(row.starts_with("<tg-button-row align=\"left\">"));
+        assert!(row.contains(
+            "<tg-button type=\"callback_data\" style=\"primary\" data=\"nav:check\">立即检查</tg-button>"
+        ));
+        assert!(row.contains(
+            "<tg-button type=\"url\" style=\"success\" url=\"http://192.9.246.141:8088/\">WebUI</tg-button>"
+        ));
+        assert!(
+            row.contains("<tg-button type=\"copy_text\" text=\"sec&amp;ret\">复制密码</tg-button>")
+        );
+        assert!(row.contains(
+            "<tg-button type=\"callback_data\" style=\"danger\" data=\"wdely:1\">删除</tg-button>"
+        ));
+        assert!(row.contains("<tg-button type=\"disabled\">1/3</tg-button>"));
     }
 }

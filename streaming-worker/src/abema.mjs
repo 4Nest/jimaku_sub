@@ -48,6 +48,11 @@ async function fetchTextWithProxy(url, dispatcher, cookieHeader = '') {
 async function discoverAbemaEpisodes({ sourceUrl, titleId, cookieStore, proxyUrl, profileDir }) {
   const abemaProfileDir = path.join(profileDir, 'abema');
   fs.mkdirSync(abemaProfileDir, { recursive: true });
+  for (const lockName of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+    try {
+      fs.rmSync(path.join(abemaProfileDir, lockName), { force: true });
+    } catch (_) {}
+  }
   const { cookies } = cookieStore.getSiteCookies(['abema.tv']);
 
   const chromePath = (process.env.CHROME_EXECUTABLE_PATH || '/usr/bin/google-chrome').trim();
