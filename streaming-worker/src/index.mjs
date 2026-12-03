@@ -8,6 +8,8 @@ import { syncAbemaWatch } from './abema.mjs';
 import { syncTverWatch } from './tver.mjs';
 import { buildZipBuffer } from './zip-utils.mjs';
 import { sanitizeFilename } from './converter.mjs';
+import { syncFromCookieCloud } from './cookiecloud-client.mjs';
+import { probeProxyGeo, verifyPlatformCookies } from './cookie-verify.mjs';
 import {
   computeNextWakeDelaySec,
   effectiveWatchIntervalSec,
@@ -42,6 +44,18 @@ let pendingRescan = false;
 let lastCycleAt = null;
 let nextCycleAt = null;
 let scheduleTimer = null;
+let cookieCloudConfig = { enabled: false, server_url: '', uuid: '', password: '' };
+let lastCookieCloudSyncAt = null;
+let lastCookieCloudError = null;
+
+function proxyForPlatform(platform) {
+  const p = String(platform || '').toLowerCase();
+  if (p === 'netflix') return NETFLIX_PROXY;
+  if (p === 'amazon') return AMAZON_PROXY;
+  if (p === 'abema') return ABEMA_PROXY;
+  if (p === 'tver') return TVER_PROXY;
+  return STREAMING_PROXY;
+}
 
 function platformDisplayName(platform) {
   return { netflix: 'Netflix', amazon: 'Amazon', abema: 'Abema', tver: 'TVer' }[platform] || platform;
@@ -98,7 +112,7 @@ async function apiRequest(method, apiPath, body) {
   return res.json();
 }
 
-async function syncIntervalFromMaster() {
+async function syncConfigFromMaster() {
   try {
     const cfg = await apiRequest('GET', '/api/worker-config');
     const next = Number(cfg && cfg.worker_interval_seconds);
@@ -106,7 +120,34 @@ async function syncIntervalFromMaster() {
       console.log(`[worker] synced dynamic interval from master: ${intervalSec}s -> ${next}s`);
       intervalSec = Math.round(next);
     }
+    if (cfg && cfg.cookiecloud && typeof cfg.cookiecloud === 'object') {
+      cookieCloudConfig = {
+        enabled: Boolean(cfg.cookiecloud.enabled),
+        server_url: String(cfg.cookiecloud.server_url || '').trim(),
+        uuid: String(cfg.cookiecloud.uuid || '').trim(),
+        password: String(cfg.cookiecloud.password || '').trim(),
+      };
+    }
   } catch (_) {}
+}
+
+async function performCookieCloudSync(overrideCfg = null) {
+  const cfg = overrideCfg || cookieCloudConfig;
+  const res = await syncFromCookieCloud({
+    serverUrl: cfg.server_url,
+    uuid: cfg.uuid,
+    password: cfg.password,
+    cookieStore,
+  });
+  lastCookieCloudSyncAt = new Date().toISOString();
+  lastCookieCloudError = null;
+  for (const plat of res.updated_platforms || []) {
+    pausedPlatformFingerprint.delete(plat);
+  }
+  console.log(
+    `[cookiecloud] synced domains=${res.total_domains} nf=${res.synced.netflix} amzn=${res.synced.amazon} abema=${res.synced.abema}`
+  );
+  return res;
 }
 
 async function sendAlert(platform, message) {
@@ -132,7 +173,20 @@ async function runCheckCycle(reason = 'scheduled', targetWatchId = null) {
   console.log(`[worker] starting check cycle (${reason})...`);
   let latestWatches = null;
   try {
-    await syncIntervalFromMaster();
+    await syncConfigFromMaster();
+    if (
+      cookieCloudConfig.enabled &&
+      cookieCloudConfig.server_url &&
+      cookieCloudConfig.uuid &&
+      cookieCloudConfig.password
+    ) {
+      try {
+        await performCookieCloudSync();
+      } catch (ccErr) {
+        lastCookieCloudError = ccErr.message;
+        console.warn(`[cookiecloud] auto-sync failed: ${ccErr.message}`);
+      }
+    }
     const watches = await apiRequest('GET', '/api/watches');
     latestWatches = Array.isArray(watches) ? watches : [];
     if (latestWatches.length === 0) {
@@ -343,8 +397,74 @@ function startHttpServer() {
           next_cycle_at: nextCycleAt,
           paused_platforms: Array.from(pausedPlatformFingerprint.keys()),
           cookies: cookieStore.inspectPlatforms(),
+          cookiecloud: {
+            enabled: cookieCloudConfig.enabled,
+            configured: Boolean(
+              cookieCloudConfig.server_url && cookieCloudConfig.uuid && cookieCloudConfig.password
+            ),
+            last_sync_at: lastCookieCloudSyncAt,
+            last_error: lastCookieCloudError,
+          },
         })
       );
+      return;
+    }
+
+    if (req.method === 'GET' && u.pathname === '/proxy/geo') {
+      if (!checkBearer(req, res)) return;
+      const geo = await probeProxyGeo(STREAMING_PROXY);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(geo));
+      return;
+    }
+
+    if (req.method === 'POST' && u.pathname === '/cookies/verify') {
+      if (!checkBearer(req, res)) return;
+      const body = await readJsonBody(req);
+      const platform = String((body && body.platform) || '').toLowerCase();
+      try {
+        const result = await verifyPlatformCookies(platform, cookieStore, proxyForPlatform(platform));
+        if (result.valid && result.jp_unlocked !== false) {
+          pausedPlatformFingerprint.delete(platform);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && u.pathname === '/cookiecloud/sync') {
+      if (!checkBearer(req, res)) return;
+      const body = await readJsonBody(req);
+      await syncConfigFromMaster();
+      const override =
+        body && body.server_url && body.uuid && body.password
+          ? {
+              server_url: String(body.server_url),
+              uuid: String(body.uuid),
+              password: String(body.password),
+            }
+          : null;
+      try {
+        const result = await performCookieCloudSync(override);
+        if (body && body.trigger === true) {
+          void runCheckCycle('cookiecloud-sync');
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ...result,
+            cookies: cookieStore.inspectPlatforms(),
+          })
+        );
+      } catch (err) {
+        lastCookieCloudError = err.message;
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
       return;
     }
 
@@ -361,6 +481,7 @@ function startHttpServer() {
         intervalSec = Math.round(next);
         console.log(`[worker] interval updated dynamically to ${intervalSec}s`);
       }
+      await syncConfigFromMaster();
       if (!running) {
         void recomputeScheduleFromMaster();
       }

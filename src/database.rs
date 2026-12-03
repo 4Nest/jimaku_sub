@@ -1103,6 +1103,10 @@ impl Database {
             goindex_password: cfg.goindex.password.clone(),
             scheduler_interval_seconds: cfg.scheduler.interval_seconds.max(60),
             worker_interval_seconds: default_worker_interval(),
+            cookiecloud_enabled: false,
+            cookiecloud_url: String::new(),
+            cookiecloud_uuid: String::new(),
+            cookiecloud_password: String::new(),
         };
         if let Some((raw,)) = row {
             if let Ok(mut saved) = serde_json::from_str::<SourceSettings>(&raw) {
@@ -1266,6 +1270,14 @@ pub struct SourceSettings {
     pub scheduler_interval_seconds: u64,
     #[serde(default = "default_worker_interval")]
     pub worker_interval_seconds: u64,
+    #[serde(default)]
+    pub cookiecloud_enabled: bool,
+    #[serde(default)]
+    pub cookiecloud_url: String,
+    #[serde(default)]
+    pub cookiecloud_uuid: String,
+    #[serde(default)]
+    pub cookiecloud_password: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

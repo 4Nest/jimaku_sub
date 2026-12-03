@@ -92,7 +92,17 @@ pub fn webui_routes() -> Router<IngestState> {
             "/web/api/cookies",
             get(api_get_cookies).post(api_save_cookies),
         )
+        .route("/web/api/cookies/verify", post(api_verify_cookies))
         .route("/web/api/cookies/:platform", delete(api_delete_cookies))
+        .route(
+            "/web/api/cookiecloud",
+            get(api_get_cookiecloud).put(api_put_cookiecloud),
+        )
+        .route("/web/api/cookiecloud/sync", post(api_sync_cookiecloud))
+        .route("/web/api/proxy/nodes", get(api_proxy_nodes))
+        .route("/web/api/proxy/select", post(api_proxy_select))
+        .route("/web/api/proxy/refresh", post(api_proxy_refresh))
+        .route("/web/api/proxy/geo", get(api_proxy_geo))
         .route("/web/api/history", get(api_history))
 }
 
@@ -333,6 +343,10 @@ async fn api_overview(
             goindex_password: state.config.goindex.password.clone(),
             scheduler_interval_seconds: state.config.scheduler.interval_seconds.max(60),
             worker_interval_seconds: 1200,
+            cookiecloud_enabled: false,
+            cookiecloud_url: String::new(),
+            cookiecloud_uuid: String::new(),
+            cookiecloud_password: String::new(),
         });
     let worker_status = fetch_worker_status(&state).await;
     let cookies = inspect_cookies_file(Path::new(&state.config.webui.cookies_file));
@@ -927,6 +941,10 @@ async fn api_put_sources(
         goindex_password: password,
         scheduler_interval_seconds,
         worker_interval_seconds,
+        cookiecloud_enabled: current.cookiecloud_enabled,
+        cookiecloud_url: current.cookiecloud_url,
+        cookiecloud_uuid: current.cookiecloud_uuid,
+        cookiecloud_password: current.cookiecloud_password,
     };
     state
         .db
@@ -1389,6 +1407,250 @@ async fn api_delete_cookies(
     })))
 }
 
+#[derive(Deserialize)]
+struct VerifyCookieReq {
+    platform: String,
+}
+
+async fn api_verify_cookies(
+    State(state): State<IngestState>,
+    headers: HeaderMap,
+    Json(req): Json<VerifyCookieReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    require_auth(&headers, &state).await?;
+    let plat = req.platform.trim().to_ascii_lowercase();
+    if !matches!(plat.as_str(), "netflix" | "amazon" | "abema") {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "仅支持检测 netflix / amazon / abema",
+        ));
+    }
+    let val = call_worker_json(
+        &state,
+        reqwest::Method::POST,
+        "/cookies/verify",
+        Some(serde_json::json!({ "platform": plat })),
+        35,
+    )
+    .await?;
+    Ok(Json(val))
+}
+
+#[derive(Serialize)]
+struct CookieCloudPublic {
+    enabled: bool,
+    url: String,
+    uuid: String,
+    password_set: bool,
+}
+
+async fn api_get_cookiecloud(
+    State(state): State<IngestState>,
+    headers: HeaderMap,
+) -> Result<Json<CookieCloudPublic>, (StatusCode, Json<ErrorResponse>)> {
+    require_auth(&headers, &state).await?;
+    let s = state
+        .db
+        .get_effective_source_settings(&state.config)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(CookieCloudPublic {
+        enabled: s.cookiecloud_enabled,
+        url: s.cookiecloud_url,
+        uuid: s.cookiecloud_uuid,
+        password_set: !s.cookiecloud_password.trim().is_empty(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct SaveCookieCloudReq {
+    enabled: bool,
+    url: String,
+    uuid: String,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+async fn api_put_cookiecloud(
+    State(state): State<IngestState>,
+    headers: HeaderMap,
+    Json(req): Json<SaveCookieCloudReq>,
+) -> Result<Json<CookieCloudPublic>, (StatusCode, Json<ErrorResponse>)> {
+    require_auth(&headers, &state).await?;
+    let url = req.url.trim().trim_end_matches('/').to_string();
+    let uuid = req.uuid.trim().to_string();
+    if req.enabled && (url.is_empty() || uuid.is_empty()) {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "开启 CookieCloud 同步需填写服务地址与 UUID",
+        ));
+    }
+    if !(url.is_empty() || url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "CookieCloud 服务地址必须以 http:// 或 https:// 开头",
+        ));
+    }
+    let mut settings = state
+        .db
+        .get_effective_source_settings(&state.config)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    settings.cookiecloud_enabled = req.enabled;
+    settings.cookiecloud_url = url;
+    settings.cookiecloud_uuid = uuid;
+    if let Some(pwd) = req.password {
+        let trimmed = pwd.trim();
+        if !trimmed.is_empty() {
+            settings.cookiecloud_password = trimmed.to_string();
+        }
+    }
+    if settings.cookiecloud_enabled && settings.cookiecloud_password.trim().is_empty() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "开启 CookieCloud 同步需填写端对端加密密码",
+        ));
+    }
+    state
+        .db
+        .save_source_settings(&settings)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    trigger_worker_endpoint(&state, "/config", serde_json::json!({})).await;
+
+    Ok(Json(CookieCloudPublic {
+        enabled: settings.cookiecloud_enabled,
+        url: settings.cookiecloud_url,
+        uuid: settings.cookiecloud_uuid,
+        password_set: !settings.cookiecloud_password.trim().is_empty(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct SyncCookieCloudReq {
+    #[serde(default)]
+    trigger: Option<bool>,
+}
+
+async fn api_sync_cookiecloud(
+    State(state): State<IngestState>,
+    headers: HeaderMap,
+    Json(req): Json<SyncCookieCloudReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    require_auth(&headers, &state).await?;
+    let val = call_worker_json(
+        &state,
+        reqwest::Method::POST,
+        "/cookiecloud/sync",
+        Some(serde_json::json!({ "trigger": req.trigger.unwrap_or(false) })),
+        35,
+    )
+    .await?;
+    Ok(Json(val))
+}
+
+// ---------- 代理节点热切换与出口检测 ----------
+
+fn proxy_control_base_url() -> String {
+    std::env::var("PROXY_CONTROL_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://proxy:7891".to_string())
+}
+
+async fn call_proxy_json(
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+    timeout_secs: u64,
+) -> Result<serde_json::Value, (StatusCode, Json<ErrorResponse>)> {
+    let url = format!("{}{}", proxy_control_base_url(), path);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut req = client.request(method, &url);
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req.send().await.map_err(|e| {
+        err_resp(
+            StatusCode::BAD_GATEWAY,
+            format!("代理控制服务不可达: {}", e),
+        )
+    })?;
+    let status = resp.status();
+    let val = resp
+        .json::<serde_json::Value>()
+        .await
+        .unwrap_or_else(|_| serde_json::json!({ "error": format!("HTTP {}", status) }));
+    if !status.is_success() {
+        let msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("代理控制接口返回错误");
+        return Err(err_resp(StatusCode::BAD_GATEWAY, msg.to_string()));
+    }
+    Ok(val)
+}
+
+async fn api_proxy_nodes(
+    State(state): State<IngestState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    require_auth(&headers, &state).await?;
+    let val = call_proxy_json(reqwest::Method::GET, "/nodes", None, 10).await?;
+    Ok(Json(val))
+}
+
+#[derive(Deserialize)]
+struct SelectProxyReq {
+    node: String,
+}
+
+async fn api_proxy_select(
+    State(state): State<IngestState>,
+    headers: HeaderMap,
+    Json(req): Json<SelectProxyReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    require_auth(&headers, &state).await?;
+    let val = call_proxy_json(
+        reqwest::Method::POST,
+        "/select",
+        Some(serde_json::json!({ "node": req.node })),
+        15,
+    )
+    .await?;
+    Ok(Json(val))
+}
+
+async fn api_proxy_refresh(
+    State(state): State<IngestState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    require_auth(&headers, &state).await?;
+    let val = call_proxy_json(
+        reqwest::Method::POST,
+        "/refresh",
+        Some(serde_json::json!({})),
+        25,
+    )
+    .await?;
+    Ok(Json(val))
+}
+
+async fn api_proxy_geo(
+    State(state): State<IngestState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    require_auth(&headers, &state).await?;
+    let val = call_worker_json(&state, reqwest::Method::GET, "/proxy/geo", None, 20).await?;
+    Ok(Json(val))
+}
+
 // ---------- 推送记录 ----------
 
 #[derive(Deserialize)]
@@ -1427,6 +1689,51 @@ fn worker_base_url(state: &IngestState) -> Option<String> {
             .trim_end_matches('/')
             .to_string(),
     )
+}
+
+async fn call_worker_json(
+    state: &IngestState,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+    timeout_secs: u64,
+) -> Result<serde_json::Value, (StatusCode, Json<ErrorResponse>)> {
+    let Some(base) = worker_base_url(state) else {
+        return Err(err_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "未配置 WORKER_TRIGGER_URL",
+        ));
+    };
+    let url = format!("{}{}", base, path);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut req = client.request(method, &url);
+    let token = state.config.ingest.token.trim();
+    if !token.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", token));
+    }
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, format!("Worker 服务不可达: {}", e)))?;
+    let status = resp.status();
+    let val = resp
+        .json::<serde_json::Value>()
+        .await
+        .unwrap_or_else(|_| serde_json::json!({ "error": format!("HTTP {}", status) }));
+    if !status.is_success() {
+        let msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Worker 返回错误");
+        return Err(err_resp(StatusCode::BAD_GATEWAY, msg.to_string()));
+    }
+    Ok(val)
 }
 
 async fn fetch_worker_status(state: &IngestState) -> Option<serde_json::Value> {

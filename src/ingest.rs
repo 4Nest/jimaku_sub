@@ -205,7 +205,13 @@ async fn get_worker_config(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::json!({
-        "worker_interval_seconds": settings.worker_interval_seconds
+        "worker_interval_seconds": settings.worker_interval_seconds,
+        "cookiecloud": {
+            "enabled": settings.cookiecloud_enabled,
+            "server_url": settings.cookiecloud_url,
+            "uuid": settings.cookiecloud_uuid,
+            "password": settings.cookiecloud_password
+        }
     })))
 }
 

@@ -94,7 +94,29 @@ export async function fetchNetflixMetadata(seriesId, cookieStore, proxyUrl) {
 
     const data = await resp.json();
     if (!data || !data.video) {
-      throw new AuthExpiredError('Netflix 元数据缺少 video 字段（可能需要重新登录）');
+      // 区分「Cookie 真正失效」与「账号已登录但该剧在当前片库地区不可看（如 HK 账号或代理未解锁日区）」
+      let browseGeo = null;
+      let signedIn = false;
+      try {
+        const br = await undiciFetch('https://www.netflix.com/browse', {
+          dispatcher,
+          headers: { Cookie: header, 'User-Agent': USER_AGENT, 'Accept-Language': 'ja-JP,ja;q=0.9' },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (br.status === 200) {
+          const bHtml = await br.text();
+          signedIn = /"membershipStatus":"CURRENT_MEMBER"/.test(bHtml);
+          browseGeo = (bHtml.match(/"currentCountry":"([A-Z]{2})"/) || [])[1] || null;
+        }
+      } catch (_) {}
+
+      if (signedIn) {
+        throw new Error(
+          `剧集 ${seriesId} 在当前账号片库地区(${browseGeo || '未知'})不可看（代理未解锁日区版权或账号锁区，Cookie 本身仍有效）`
+        );
+      }
+      throw new AuthExpiredError('Netflix Cookie 已失效（元数据缺少 video 且未登录，请更新 Cookie）');
     }
 
     const video = data.video;

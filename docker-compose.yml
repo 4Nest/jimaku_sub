@@ -35,6 +35,7 @@ services:
       - WEBUI_PASSWORD=${WEBUI_PASSWORD:-}
       - WEBUI_URL=${WEBUI_URL:-}
       - COOKIES_FILE=/app/worker-profile/cookies.txt
+      - PROXY_CONTROL_URL=${PROXY_CONTROL_URL:-http://proxy:7891}
       #- SCHEDULER_INTERVAL_SECONDS=300
       #- SUBSCRIPTION_ANILIST_IDS=16498,1535
       #- SUBSCRIPTION_NAME_KEYWORDS=Attack on Titan,Shingeki
@@ -53,7 +54,7 @@ services:
       retries: 3
       start_period: 60s
 
-  # 日本节点代理 sidecar（gost v3，支持 gost-relay 链式 IPv4->IPv6 转发与双日本节点故障转移，仅内网暴露 :7890）
+  # 代理 sidecar（gost v3，支持 gost-relay 链式转发、自动日本故障转移与 WebUI 热切换全部订阅节点，仅内网暴露 :7890/:7891）
   proxy:
     build: ./proxy
     container_name: jimaku-proxy
@@ -62,6 +63,10 @@ services:
       - PROXY_SUBSCRIPTION_URL=${PROXY_SUBSCRIPTION_URL:-}
       - PROXY_JP_FILTER=${PROXY_JP_FILTER:-日本|JP|Tokyo|Osaka|東京|大阪}
       - PROXY_PORT=7890
+      - PROXY_CONTROL_PORT=7891
+      - PROXY_STATE_FILE=/data/proxy_state.json
+    volumes:
+      - ./worker-profile:/data
 
   # Netflix / Amazon / ABEMA 日字自动抓取 Worker（读取手动维护 cookies.txt + 走 proxy 日本节点）
   streaming-worker:
@@ -84,6 +89,7 @@ services:
       - AMAZON_PROXY=${AMAZON_PROXY:-}
       - ABEMA_PROXY=${ABEMA_PROXY:-}
       - COOKIES_FILE=/app/profile/cookies.txt
+      - PROXY_CONTROL_URL=${PROXY_CONTROL_URL:-http://proxy:7891}
     volumes:
       - ./worker-profile:/app/profile
     healthcheck:
