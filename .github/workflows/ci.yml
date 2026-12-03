@@ -26,6 +26,9 @@ jobs:
       - name: Test streaming-worker
         working-directory: streaming-worker
         run: node --test test/*.test.mjs
+      - name: Build shadcn WebUI
+        working-directory: webui
+        run: npm ci && npm run build
 
   docker-pr:
     if: github.event_name == 'pull_request'

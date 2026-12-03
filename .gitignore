@@ -4,6 +4,9 @@
 /downloads
 /worker-profile
 streaming-worker/node_modules
+webui/node_modules
+webui/dist
+webui/*.tsbuildinfo
 .env
 .DS_Store
 .claude/
